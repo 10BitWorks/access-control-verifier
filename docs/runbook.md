@@ -838,7 +838,9 @@ Execute the following steps sequentially on `10.7.1.106` (or via SSH as root):
    > Because `built_in_database` is evaluated first and global fallback is `deny`, listener-scoped rules in the file source govern anonymous access on 1884 while authenticated principals on 1883 hit their DB rules first.
 
 2. **Create the Inspection Listener on Port 1884 (REST API)**:
-   > **BENCH-VERIFY FIRST NOTE**: The listener creation payload shape (`PUT` or `POST /api/v5/listeners`) is unverified against live EMQX 6.2 on this host. Inspect existing listeners via `GET /api/v5/listeners` first to confirm the exact schema keys (e.g., `type: "tcp"`, `name: "inspection"`, `bind: "1884"` or `bind: "0.0.0.0:1884"`).
+   > **Verified Listener Recon (2026-11-02)**: `GET /api/v5/listeners` run against the live broker returns four listeners: `tcp:default` (bind `0.0.0.0:1883`, running, 3 conns), `ssl:default` (`0.0.0.0:8883`), `ws:default` (`0.0.0.0:8083`), and `wss:default` (`0.0.0.0:8084`). A TCP listener's schema fields are `id, name, type, bind, number, enable` (+ nested `status` in GET responses). The creation payload for the inspection listener is therefore: `{"type":"tcp","name":"inspection","bind":"0.0.0.0:1884","enable":true}`. *Residual note*: Confirm at execution time whether `POST` or `PUT` on `/api/v5/listeners` vs `/api/v5/listeners/tcp:inspection` accepts creation (read-only recon could not test writes).
+   >
+   > *Listener authn scope*: The existing ssl/ws/wss listeners are covered by the global authentication flip (authn is broker-wide, not per-listener), while the inspection listener opts OUT via its per-listener `enable_authn: false` setting (EMQX per-listener override) — confirm `enable_authn` as the exact key in the listener schema docs at execution.
    
    First inspect existing listeners:
    ```bash
@@ -846,15 +848,14 @@ Execute the following steps sequentially on `10.7.1.106` (or via SSH as root):
      "${EMQX_BASE}/api/v5/listeners" | jq .
    ```
    
-   Create the listener `tcp:inspection` bound to port 1884 (bench-verify payload shape):
+   Create the listener `tcp:inspection` bound to port 1884:
    ```bash
    cat << 'EOF' > /tmp/s2_listener_inspection.json
    {
      "type": "tcp",
      "name": "inspection",
-     "bind": "1884",
-     "enable": true,
-     "max_connections": 1024
+     "bind": "0.0.0.0:1884",
+     "enable": true
    }
    EOF
 

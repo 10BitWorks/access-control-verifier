@@ -268,6 +268,7 @@ pub struct SimulatedDevice {
     pub roster_gen: u64,
     pub masters: [MasterKey; 2],
     pub outbox: VecDeque<OutboxRecord>,
+    pub outbox_acked_up_to: u64,
     pub time_anchor: SimulatedTimeAnchor,
     pub pending_consult_tap_id: Option<String>,
     pub git_sha: String,
@@ -289,6 +290,7 @@ impl SimulatedDevice {
                 },
             ],
             outbox: VecDeque::new(),
+            outbox_acked_up_to: 0,
             time_anchor: SimulatedTimeAnchor::new(),
             pending_consult_tap_id: None,
             git_sha: "sim_test_sha".to_string(),
@@ -340,20 +342,33 @@ impl SimulatedDevice {
 
     /// Build Outbox Head Flush payload.
     /// Mirrors `keygate-esp-access-devices/src/node.rs:1683-1735`
+    /// Selects the first unacked record (`tap_seq > outbox_acked_up_to`) from the first 8 records.
     pub fn build_head_flush_payload(&self) -> Option<(u64, String)> {
-        let head = self.outbox.front()?;
-        let tap_id = format!("{}:{}", self.device_id, head.tap_seq);
+        let unacked = self
+            .outbox
+            .iter()
+            .take(8)
+            .find(|rec| rec.tap_seq > self.outbox_acked_up_to)?;
+        let tap_id = format!("{}:{}", self.device_id, unacked.tap_seq);
         let payload = json!({
             "tap_id": tap_id,
-            "uid": hex::encode(head.uid),
-            "counter": head.counter,
+            "uid": hex::encode(unacked.uid),
+            "counter": unacked.counter,
             "cmac": "0000000000000000",
-            "decision": head.decision,
-            "reason": head.reason,
-            "key_version": head.key_version,
+            "decision": unacked.decision,
+            "reason": unacked.reason,
+            "key_version": unacked.key_version,
         })
         .to_string();
-        Some((head.tap_seq, payload))
+        Some((unacked.tap_seq, payload))
+    }
+
+    /// Compact outbox: evicts acknowledged records (`tap_seq <= outbox_acked_up_to`).
+    /// Mirrors `keygate_store.rs:816-862` (store.compact()).
+    pub fn compact(&mut self) -> bool {
+        let orig_len = self.outbox.len();
+        self.outbox.retain(|rec| rec.tap_seq > self.outbox_acked_up_to);
+        self.outbox.len() < orig_len
     }
 
     /// On Ack received on `keygate/v2/{id}/ack`.
@@ -378,14 +393,8 @@ impl SimulatedDevice {
         // tap_id format: "<device_id>:<seq-decimal>"
         if let Some(pos) = ack.tap_id.find(':') {
             if let Ok(seq) = ack.tap_id[pos + 1..].parse::<u64>() {
-                // store.ack_up_to(seq) advances horizon:
-                // pop records from front where tap_seq <= seq
-                while let Some(front) = self.outbox.front() {
-                    if front.tap_seq <= seq {
-                        self.outbox.pop_front();
-                    } else {
-                        break;
-                    }
+                if seq > self.outbox_acked_up_to {
+                    self.outbox_acked_up_to = seq;
                 }
             }
         }
@@ -477,7 +486,7 @@ async fn outbox_drain_advances_on_report_ack() {
     let mut iterations = 0;
     let mut simulated_uptime_ms = 1000u64;
 
-    while !device.outbox.is_empty() && iterations < max_iterations {
+    while device.build_head_flush_payload().is_some() && iterations < max_iterations {
         iterations += 1;
         simulated_uptime_ms += 100;
 
@@ -527,12 +536,18 @@ async fn outbox_drain_advances_on_report_ack() {
     }
 
     assert_eq!(
-        device.outbox.len(),
-        0,
-        "outbox must be completely drained; remaining: {}",
-        device.outbox.len()
+        device.outbox_acked_up_to, 3,
+        "all records up to :3 must be marked acknowledged"
+    );
+    assert!(
+        device.build_head_flush_payload().is_none(),
+        "no unacked records should remain for flush"
     );
     assert_eq!(iterations, 3, "expected exactly 3 flushes for 3 records");
+
+    // Compacting outbox evicts the acked records
+    assert!(device.compact());
+    assert_eq!(device.outbox.len(), 0);
 
     spawned.presence_task.abort();
     spawned.acl_task.abort();
@@ -969,6 +984,177 @@ async fn republish_storm_preserves_exactly_one_row() {
         anomalies, 0,
         "no report_rejected anomaly should be logged during storm"
     );
+
+    spawned.presence_task.abort();
+    spawned.acl_task.abort();
+}
+
+/// Scenario 7: `:1`-flood regression
+/// Validates:
+/// 1. An acknowledged record (e.g. :1) is never republished once acked.
+/// 2. Records behind it (e.g. :125, :126) DO flush cleanly.
+/// 3. Post-"reboot" (watermark reset to 0) replay converges once acks flow.
+#[tokio::test]
+async fn outbox_flood_regression_and_post_reboot_convergence() {
+    let broker = start_broker();
+    let (store, _db) = build_store("door-flood", 1);
+    let master = Key::from_hex(MASTER_HEX).expect("master key");
+
+    let spawned = spawn(
+        &MqttConfig {
+            host: "127.0.0.1".to_string(),
+            port: broker.port,
+            tls: false,
+            username: None,
+            password: None,
+            client_id: "verifier-flood-test".to_string(),
+        },
+        Arc::clone(&store),
+        master.clone(),
+    );
+
+    let (client, mut eventloop) =
+        AsyncClient::new(client_options(broker.port, "sim-device-flood"), 32);
+    client
+        .subscribe("keygate/v2/door-flood/ack", QoS::AtLeastOnce)
+        .await
+        .expect("sub ack");
+    wait_for_suback(&mut eventloop).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut device = SimulatedDevice::new("door-flood");
+
+    // Enqueue 3 records: :1 (old bring-up record), :125, :126 (offline drill records)
+    for seq in [1u64, 125, 126] {
+        device.outbox.push_back(OutboxRecord {
+            tap_seq: seq,
+            uid: [0x04, 0x75, 0x4f, 0x62, 0x1e, 0x18, 0x90],
+            counter: seq as u32 * 10,
+            decision: "granted".to_string(),
+            reason: "granted".to_string(),
+            key_version: Some(1),
+        });
+    }
+
+    // Step 1: Flush pass 1 publishes :1
+    let (seq1, payload1) = device
+        .build_head_flush_payload()
+        .expect("first unacked record");
+    assert_eq!(seq1, 1);
+    client
+        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, payload1)
+        .await
+        .expect("pub report 1");
+
+    // Receive ack for :1
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_ack1 = false;
+    while tokio::time::Instant::now() < deadline {
+        let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
+        if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
+            if p.topic == "keygate/v2/door-flood/ack" {
+                let ack = device.on_ack_received(&p.payload, 1000).expect("parse ack");
+                assert_eq!(ack.tap_id, "door-flood:1");
+                got_ack1 = true;
+                break;
+            }
+        }
+    }
+    assert!(got_ack1, "expected ack for tap :1");
+    assert_eq!(device.outbox_acked_up_to, 1);
+
+    // Step 2: Flush pass 2 MUST NOT republish :1 — it MUST select :125
+    let (seq2, payload2) = device
+        .build_head_flush_payload()
+        .expect("second unacked record (:125)");
+    assert_eq!(seq2, 125, ":1 must be skipped, :125 selected next");
+    client
+        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, payload2)
+        .await
+        .expect("pub report 125");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_ack2 = false;
+    while tokio::time::Instant::now() < deadline {
+        let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
+        if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
+            if p.topic == "keygate/v2/door-flood/ack" {
+                let ack = device.on_ack_received(&p.payload, 1100).expect("parse ack");
+                assert_eq!(ack.tap_id, "door-flood:125");
+                got_ack2 = true;
+                break;
+            }
+        }
+    }
+    assert!(got_ack2, "expected ack for tap :125");
+    assert_eq!(device.outbox_acked_up_to, 125);
+
+    // Step 3: Flush pass 3 MUST select :126
+    let (seq3, payload3) = device
+        .build_head_flush_payload()
+        .expect("third unacked record (:126)");
+    assert_eq!(seq3, 126, ":126 selected next");
+    client
+        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, payload3)
+        .await
+        .expect("pub report 126");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_ack3 = false;
+    while tokio::time::Instant::now() < deadline {
+        let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
+        if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
+            if p.topic == "keygate/v2/door-flood/ack" {
+                let ack = device.on_ack_received(&p.payload, 1200).expect("parse ack");
+                assert_eq!(ack.tap_id, "door-flood:126");
+                got_ack3 = true;
+                break;
+            }
+        }
+    }
+    assert!(got_ack3, "expected ack for tap :126");
+    assert_eq!(device.outbox_acked_up_to, 126);
+
+    // All records acked; publish nothing this pass
+    assert!(device.build_head_flush_payload().is_none());
+
+    // Step 4: Simulate a reboot where outbox has not yet compacted
+    // The volatile watermark resets to 0, representing flash ring state on boot
+    device.outbox_acked_up_to = 0;
+    assert_eq!(device.outbox.len(), 3);
+
+    // On reboot, the device replays from oldest record (:1)
+    let (reboot_seq1, reboot_p1) = device
+        .build_head_flush_payload()
+        .expect("reboot re-publishes :1");
+    assert_eq!(reboot_seq1, 1);
+    client
+        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, reboot_p1)
+        .await
+        .expect("pub reboot report 1");
+
+    // Verifier acks :1 again idempotently
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_reboot_ack1 = false;
+    while tokio::time::Instant::now() < deadline {
+        let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
+        if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
+            if p.topic == "keygate/v2/door-flood/ack" {
+                let ack = device.on_ack_received(&p.payload, 2000).expect("parse ack");
+                assert_eq!(ack.tap_id, "door-flood:1");
+                got_reboot_ack1 = true;
+                break;
+            }
+        }
+    }
+    assert!(got_reboot_ack1);
+    assert_eq!(device.outbox_acked_up_to, 1);
+
+    // Convergence: after ack for :1, it immediately moves to :125, NOT looping on :1
+    let (reboot_seq2, _) = device
+        .build_head_flush_payload()
+        .expect("moves to :125 after :1 acked");
+    assert_eq!(reboot_seq2, 125);
 
     spawned.presence_task.abort();
     spawned.acl_task.abort();

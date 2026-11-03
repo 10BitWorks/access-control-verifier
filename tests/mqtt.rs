@@ -1395,6 +1395,7 @@ async fn v2_hello_delta_sync_publishes_deltas() {
         .await
         .expect("sub sync");
     wait_for_suback(&mut eventloop).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     // Device is at roster_gen: 1, holds key_version: [1]
     let hello = json!({

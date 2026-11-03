@@ -759,11 +759,24 @@ v1 endpoints and configuration in the following strict order:
   Do NOT truncate or delete historical rows in `audit_log`, `devices`, or `tags`. Maintain
   `keygate1` entries for compliance and audit trail integrity.
 
-### 6. S2: Enable Broker Authentication and Per-Principal Authorization
+### 6. S2: Enable Broker Authentication and Per-Principal Authorization (Two-Listener Policy)
 
-Stage S2 transitions the keygate EMQX broker (`10.7.1.106`) from open access to enforced client authentication and per-principal topic isolation.
+Stage S2 transitions the keygate EMQX broker (`10.7.1.106`) from open access to an approved two-listener architecture: the broker remains open for anonymous **INSPECTION** (read-only monitoring for members and Ray) while enforcing authentication and per-principal isolation for all operational and sensitive publishing traffic.
 
-**Motivation**: Prior to S2, EMQX authentication is disabled. Probing with anonymous clients and arbitrary credentials confirmed that unauthenticated clients can connect, subscribe to door topics, and publish unauthorized commands or OTA payloads. S2 strictly binds client identities and enforces ACLs.
+**Policy & Architecture**:
+- **Port 1883 (`default` TCP listener - Production / Actuation / OTA)**:
+  - Authentication: **ON** (built-in database password authenticator).
+  - Principals: Seeded credentials for `verifier`, `keygate-frontdoor`, and `keygate-ops`.
+  - Authorization: Governed by `built_in_database` per-principal rules. All sensitive publishing (`access/+/cmd`, `access/+/ota/#`, `keygate/v2/+/commission`, `keygate/v2/+/ack`) and all reader/verifier interaction must occur on this port.
+  - Anonymous connections on 1883 are rejected.
+- **Port 1884 (`inspection` TCP listener - Anonymous Read-Only Observation)**:
+  - Authentication: **OFF** (anonymous connections accepted).
+  - Scope: Anyone on LAN/VPN can connect with any MQTT client (e.g., MQTT Explorer, `mosquitto_sub`) without credentials to watch messages as they flow.
+  - Authorization: Scoped **by listener** via EMQX rule syntax `{listener, <name>}` in the file source (`/api/v5/authorization/sources/file`):
+    - **ALLOW** `subscribe` on `access/#` and `keygate/v2/#`.
+    - **DENY** `publish` on `#` (strictly read-only; unauthenticated clients cannot inject commands, forge acks, trigger actuation, or push OTA chunks).
+  - Identity Note: Claiming a principal username (such as `verifier` or `keygate-ops`) on 1884 gains nothing because unverified identities have no rules or publishing rights on the inspection listener.
+  - Privacy/Exposure Ground Truth: The retained per-tag key-table leak is already closed (verifier 0.5.2 + broker retained purge); inspecting `access/#` and `keygate/v2/#` exposes taps, presence, and audit events only, which is explicitly approved.
 
 > **MONITOR PAUSE REMINDER**: Before performing the S2 rollout, pause the uptime monitors
 > for the verifier and door reader (`keygate-frontdoor`) at `https://uptime.10bitworks.com/metrics`
@@ -799,7 +812,7 @@ Pause the checks in Uptime Kuma to avoid false alarms during reconnects:
 - `keygate-frontdoor` (door reader presence)
 - `access-control-verifier` (`/healthz` endpoint)
 
-#### 6.3 The Flip: Enable Authn & Enforce ACLs
+#### 6.3 The Flip: Two-Listener Configuration Procedure
 
 Execute the following steps sequentially on `10.7.1.106` (or via SSH as root):
 
@@ -822,9 +835,75 @@ Execute the following steps sequentially on `10.7.1.106` (or via SSH as root):
    > - Sources chain: `built_in_database` FIRST (`type: "built_in_database"`), `file` SECOND (`type: "file"`). Per-principal rules are consulted before the file source.
    > - Global settings: `no_match: "deny"`, `deny_action: "ignore"`.
    >
-   > Because `built_in_database` is evaluated first and fallback is `deny`, replacing `{allow, all}` with `{deny, all}` in the file source is completely SOUND: authenticated principals hit their DB rules first; unauthenticated or unpermitted actions fall through to the file source's `{deny, all}`; and any non-match ends in `deny`. Always re-confirm on the day with the GET check above in case of configuration drift.
+   > Because `built_in_database` is evaluated first and global fallback is `deny`, listener-scoped rules in the file source govern anonymous access on 1884 while authenticated principals on 1883 hit their DB rules first.
 
-2. **Enable Built-in Database Authentication**:
+2. **Create the Inspection Listener on Port 1884 (REST API)**:
+   > **BENCH-VERIFY FIRST NOTE**: The listener creation payload shape (`PUT` or `POST /api/v5/listeners`) is unverified against live EMQX 6.2 on this host. Inspect existing listeners via `GET /api/v5/listeners` first to confirm the exact schema keys (e.g., `type: "tcp"`, `name: "inspection"`, `bind: "1884"` or `bind: "0.0.0.0:1884"`).
+   
+   First inspect existing listeners:
+   ```bash
+   curl -s -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+     "${EMQX_BASE}/api/v5/listeners" | jq .
+   ```
+   
+   Create the listener `tcp:inspection` bound to port 1884 (bench-verify payload shape):
+   ```bash
+   cat << 'EOF' > /tmp/s2_listener_inspection.json
+   {
+     "type": "tcp",
+     "name": "inspection",
+     "bind": "1884",
+     "enable": true,
+     "max_connections": 1024
+   }
+   EOF
+
+   # POST or PUT depending on schema discovered via GET
+   curl -s -X POST -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+     -H "Content-Type: application/json" \
+     -d @/tmp/s2_listener_inspection.json \
+     "${EMQX_BASE}/api/v5/listeners" | jq .
+   ```
+   
+   *Fallback (CLI / Configuration file)*: If REST listener creation fails schema validation, configure the listener in `/etc/emqx/emqx.conf` (e.g., `listeners.tcp.inspection { bind = "0.0.0.0:1884" }`) and run `emqx ctl conf reload --replace`.
+
+3. **Backup `/etc/emqx/acl.conf` for Rollback Reference**:
+   Keep a local disk backup of the pre-S2 configuration:
+   ```bash
+   cp -p /etc/emqx/acl.conf /etc/emqx/acl.conf.bak-pre-s2
+   ```
+   *Note*: On EMQX 6.2, editing `/etc/emqx/acl.conf` on disk alone was NOT observed to hot-reload authorization rules into runtime memory. The REST API manages the file authorization source authoritatively.
+
+4. **Update File Authorization Rules with Listener-Scoped Rules via REST (Verified Mechanism)**:
+   Update the file source rules to:
+   - Deny `$SYS/#` subscribe and publish globally.
+   - For `{listener, "tcp:inspection"}` (or `{listener, inspection}`):
+     - **ALLOW** `subscribe` on `access/#` and `keygate/v2/#`.
+     - **DENY** `publish` on `#`.
+     - **DENY** all other actions.
+   - Replace global `{allow, all}` with `{deny, all}`.
+
+   > **BENCH-VERIFY FIRST NOTE**: Confirm whether EMQX 6.2 listener condition syntax in the file source expects `{listener, "tcp:inspection"}` or `{listener, inspection}` or `{listener, 'tcp:inspection'}`. Read back via GET after PUT to ensure the parser accepted the rule without errors.
+
+   ```bash
+   cat << 'EOF' > /tmp/s2_file_rules.json
+   {
+     "enable": true,
+     "rules": "{deny, all, subscribe, [\"$SYS/#\"]}.\n{deny, all, publish, [\"$SYS/#\"]}.\n%% Inspection listener rules: read-only access to tap and event feeds\n{allow, {listener, \"tcp:inspection\"}, subscribe, [\"access/#\", \"keygate/v2/#\"]}.\n{deny, {listener, \"tcp:inspection\"}, publish, [\"#\"]}.\n{deny, {listener, \"tcp:inspection\"}}.\n%% S2 flip: default allow disabled; built_in_database rules govern 1883 authenticated principals\n{deny, all}."
+   }
+   EOF
+
+   curl -s -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+     -H "Content-Type: application/json" \
+     -d @/tmp/s2_file_rules.json \
+     "${EMQX_BASE}/api/v5/authorization/sources/file" | jq .
+
+   # Read-back verification to confirm rules parsed cleanly and are live
+   curl -s -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+     "${EMQX_BASE}/api/v5/authorization/sources/file" | jq -r .rules
+   ```
+
+5. **Enable Built-in Database Authentication on Port 1883**:
    Enable the password-based authenticator:
    ```bash
    curl -s -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
@@ -834,77 +913,57 @@ Execute the following steps sequentially on `10.7.1.106` (or via SSH as root):
    ```
    > **Note**: If the PUT requires the full configuration object on your EMQX build, merge the GET response with `"enable": true`.
 
-3. **Backup `/etc/emqx/acl.conf` for Rollback Reference**:
-   Keep a local disk backup of the pre-S2 configuration:
-   ```bash
-   # Create backup on broker host
-   cp -p /etc/emqx/acl.conf /etc/emqx/acl.conf.bak-pre-s2
-   ```
-   *Note*: On EMQX 6.2, editing `/etc/emqx/acl.conf` on disk alone was NOT observed to hot-reload authorization rules into runtime memory. The REST API manages the file authorization source authoritatively.
-
-4. **Update File Authorization Rules via REST (Primary Mechanism)**:
-   Fetch current file source rules, inspect the payload, and PUT the updated rule string (disabling `{allow, all}` and enforcing `{deny, all}`):
-   ```bash
-   # Inspect current live rules
-   curl -s -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
-     "${EMQX_BASE}/api/v5/authorization/sources/file" | jq .
-
-   # Update file source rules via REST PUT (replaces allow-all with deny-all)
-   # Retain standard $SYS deny rules while changing {allow, all} to {deny, all}
-   cat << 'EOF' > /tmp/s2_file_rules.json
-   {
-     "enable": true,
-     "rules": "{deny, all, subscribe, [\"$SYS/#\"]}.\n{deny, all, publish, [\"$SYS/#\"]}.\n%% S2 flip: default allow disabled; built_in_database rules govern principals\n{deny, all}."
-   }
-   EOF
-
-   curl -s -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
-     -H "Content-Type: application/json" \
-     -d @/tmp/s2_file_rules.json \
-     "${EMQX_BASE}/api/v5/authorization/sources/file" | jq .
-
-   # Read-back verification to confirm rules are live
-   curl -s -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
-     "${EMQX_BASE}/api/v5/authorization/sources/file" | jq -r .rules
-   ```
-
-   > **Command Note (`emqx ctl acl reload` DOES NOT EXIST)**:
-   > `emqx ctl acl reload` does NOT exist in EMQX 6.2 (falls through to generic CLI usage). The REST PUT above is the authoritative reload mechanism.
-   >
-   > **Fallbacks**: If the REST PUT encounters schema/validation errors:
-   > 1. CLI config reload: edit `/etc/emqx/acl.conf` and run `emqx ctl conf reload --replace` (valid in 6.2; reloads node configuration).
-   > 2. Broker restart (last resort): `systemctl restart emqx` (brief broker blip; readers fall back to local offline verification during the restart window, which is acceptable off-hours).
-
 #### 6.4 Verification Ladder
 
 Verify each rung of the ladder before declaring the flip successful:
 
-##### Rung A: Anonymous / Invalid Probes Rejected
-Attempt anonymous connection and verify connection failure:
-```bash
-# Must fail with NOT_AUTHORIZED (rc = 5 or connect error)
-mosquitto_sub -h 10.7.1.106 -p 1883 -t "access/+/log" -W 5
-# Expected output: Connection error / Not authorized (CONNACK rc 4 or 5)
-```
-Attempt connection with fake credentials:
-```bash
-mosquitto_sub -h 10.7.1.106 -p 1883 -u "fakeuser" -P "fakepass" -t "access/+/log" -W 5
-# Expected output: Connection refused: Not authorized
-```
-Attempt valid ops connection:
-```bash
-mosquitto_sub -h 10.7.1.106 -p 1883 -u "keygate-ops" -P "<ops_password>" -t "keygate/v2/+/hello" -W 5
-# Expected output: Successfully subscribes without error
-```
+##### Rung A: Inspection Listener (:1884) Allows Anonymous Subscribe, Denies Publish
+1. **Anonymous subscribe succeeds on 1884**:
+   ```bash
+   # Must connect anonymously and receive events
+   mosquitto_sub -h 10.7.1.106 -p 1884 -t "access/+/log" -W 5
+   mosquitto_sub -h 10.7.1.106 -p 1884 -t "keygate/v2/+/hello" -W 5
+   # Expected output: Connects cleanly without credentials; receives messages if active.
+   ```
+2. **Anonymous publish is rejected on 1884**:
+   ```bash
+   # Attempting to publish must be rejected or dropped by broker ACL
+   mosquitto_pub -h 10.7.1.106 -p 1884 -t "access/keygate-frontdoor/cmd" -m '{"pulse":3000}' -q 1
+   # Expected output: Publish fails / connection drops / error rc 128 (Not authorized)
+   ```
+3. **Spoofed principal gains nothing on 1884**:
+   ```bash
+   # Connecting with username "verifier" without auth on 1884 still cannot publish
+   mosquitto_pub -h 10.7.1.106 -p 1884 -u "verifier" -t "access/keygate-frontdoor/cmd" -m '{"pulse":3000}' -q 1
+   # Expected output: Denied (no publish permission on inspection listener)
+   ```
 
-##### Rung B: Door Reconnects and Hellos Resume
-Within ~60 seconds (door retry cadence), the door reader associates with embedded credentials:
+##### Rung B: Production Listener (:1883) Rejects Anonymous & Invalid Probes
+1. **Anonymous connection rejected on 1883**:
+   ```bash
+   # Must fail with NOT_AUTHORIZED (rc = 5 or connect error)
+   mosquitto_sub -h 10.7.1.106 -p 1883 -t "access/+/log" -W 5
+   # Expected output: Connection error / Not authorized (CONNACK rc 4 or 5)
+   ```
+2. **Connection with invalid credentials rejected on 1883**:
+   ```bash
+   mosquitto_sub -h 10.7.1.106 -p 1883 -u "fakeuser" -P "fakepass" -t "access/+/log" -W 5
+   # Expected output: Connection refused: Not authorized
+   ```
+3. **Valid ops connection succeeds on 1883**:
+   ```bash
+   mosquitto_sub -h 10.7.1.106 -p 1883 -u "keygate-ops" -P "<ops_password>" -t "keygate/v2/+/hello" -W 5
+   # Expected output: Successfully subscribes without error
+   ```
+
+##### Rung C: Door Reconnects and Hellos Resume on 1883
+Within ~60 seconds (door retry cadence), the door reader associates on 1883 with embedded credentials:
 ```bash
 mosquitto_sub -h 10.7.1.106 -p 1883 -u "keygate-ops" -P "<ops_password>" -t "keygate/v2/keygate-frontdoor/hello" -C 1
 ```
 **Expected output**: Hello JSON containing `git_sha`, `roster_gen`, and `key_versions: [1]`.
 
-##### Rung C: Verifier Reconnects & Ingests Events
+##### Rung D: Verifier Reconnects & Ingests Events on 1883
 Check verifier container status and logs on `10.7.1.25`:
 ```bash
 ssh link-docker "cd /opt/access-control-verifier && docker compose restart verifier"
@@ -915,12 +974,17 @@ ssh link-docker "docker logs --tail 50 -f access-control-verifier"
 - Ingestion of door presence: `presence online reader=keygate-frontdoor`.
 - Ingestion of hello: `v2 hello processed device=keygate-frontdoor`.
 
-##### Rung D: Supervised Physical Tap
-Perform one live physical tap with a provisioned member fob at the front door.
-**Expected output**:
-- Relay energizes (≤300 ms grant latency).
-- Verifier logs report `v2 tap/report ingested`.
-- Admin UI (`/admin`) Tap Reports feed displays a new `granted` tap record.
+##### Rung E: Supervised Physical Tap & Inspection Verification
+1. Perform one live physical tap with a provisioned member fob at the front door.
+2. In a separate terminal, watch on the anonymous inspection listener:
+   ```bash
+   mosquitto_sub -h 10.7.1.106 -p 1884 -t "keygate/v2/+/tap" -v
+   ```
+3. **Expected output**:
+   - Relay energizes (≤300 ms grant latency).
+   - Tap message appears on the anonymous inspection subscriber on 1884.
+   - Verifier logs report `v2 tap/report ingested`.
+   - Admin UI (`/admin`) Tap Reports feed displays a new `granted` tap record.
 
 #### 6.5 Rollback Procedure
 
@@ -944,6 +1008,7 @@ If any verification step fails, execute immediate rollback:
    # Restore backup file on disk
    cp /etc/emqx/acl.conf.bak-pre-s2 /etc/emqx/acl.conf
    ```
+
 2. **Disable Built-in Database Authentication**:
    ```bash
    curl -s -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
@@ -951,13 +1016,22 @@ If any verification step fails, execute immediate rollback:
      -d '{"enable": false}' \
      "${EMQX_BASE}/api/v5/authentication/password_based%3Abuilt_in_database" | jq .
    ```
-3. **Verify Reconnect**:
-   Verify anonymous `mosquitto_sub` succeeds again and readers reconnect. Restart the verifier container if needed (`docker compose restart verifier`).
+
+3. **Delete or Disable Port 1884 Inspection Listener**:
+   Remove or disable the inspection listener via REST:
+   ```bash
+   curl -s -X DELETE -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+     "${EMQX_BASE}/api/v5/listeners/tcp:inspection" | jq .
+   ```
+   *(If configured via `emqx.conf`, comment out the `listeners.tcp.inspection` block and run `emqx ctl conf reload --replace`)*.
+
+4. **Verify Reconnect**:
+   Verify anonymous `mosquitto_sub` succeeds again on 1883 and readers reconnect. Restart the verifier container if needed (`docker compose restart verifier`).
 
 #### 6.6 Post-S2 Operations
 
-All administrative tools and scripts connecting over MQTT now require credentials:
-- **OTA Pushes**: Future firmware pushes via `ota-push.py` must provide ops credentials:
+All administrative tools and operational scripts connecting over MQTT now target port 1883 with credentials:
+- **OTA Pushes**: Future firmware pushes via `ota-push.py` target port 1883 with ops credentials:
   ```bash
   python3 scripts/ota-push.py <image.bin> keygate-frontdoor 10.7.1.106 --prod \
     --user keygate-ops --pass <password_from_ops_file>
@@ -968,6 +1042,7 @@ All administrative tools and scripts connecting over MQTT now require credential
   export MQTT_PASSWORD=<password_from_ops_file>
   python3 scripts/ota-push.py <image.bin> keygate-frontdoor 10.7.1.106 --prod
   ```
+- **Member / Demo Monitoring**: Members and Ray can point MQTT Explorer or tools directly to `10.7.1.106:1884` (no credentials needed) to view door activity and telemetry in real time.
 - **Unpause Monitors**: Unpause Uptime Kuma monitors once verification completes.
 
 

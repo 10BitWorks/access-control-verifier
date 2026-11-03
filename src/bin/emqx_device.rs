@@ -41,10 +41,13 @@ the broker and requires credentials via environment variables.
 
 Targets / topic sets:
   device:
-    gate    publish:   access/{id}/auth, access/{id}/presence,
+    gate    publish:   access/{id}/auth, access/{id}/presence, access/{id}/log,
+                       access/{id}/ota/status,
                        keygate/v2/{id}/hello, keygate/v2/{id}/tap,
                        keygate/v2/{id}/report, keygate/v2/{id}/diag
-            subscribe: access/{id}/cmd, access/{id}/acl,
+            subscribe: access/{id}/cmd, access/{id}/acl, access/{id}/presence,
+                       access/{id}/ota/meta, access/{id}/ota/data,
+                       access/{id}/ota/end,
                        keygate/v2/{id}/ack, keygate/v2/{id}/sync,
                        keygate/v2/{id}/commission, keygate/v2/{id}/diag/drain
     writer  gate topics plus publish+subscribe writer/{id}/job
@@ -238,7 +241,9 @@ fn rule(action: Action, topic: String) -> AclRule {
 /// Build the complete topic ACL rules for a device principal.
 ///
 /// Includes:
-/// - Legacy access rules: `access/{id}/auth`, `access/{id}/presence` (pub); `access/{id}/cmd`, `access/{id}/acl` (sub)
+/// - Legacy access rules:
+///     - Publish: `access/{id}/auth`, `access/{id}/presence`, `access/{id}/log`, `access/{id}/ota/status`
+///     - Subscribe: `access/{id}/cmd`, `access/{id}/acl`, `access/{id}/presence`, `access/{id}/ota/meta`, `access/{id}/ota/data`, `access/{id}/ota/end`
 /// - Optional legacy writer rules: `writer/{id}/job` (pub + sub)
 /// - v2 device rules:
 ///     - Publish: `keygate/v2/{id}/hello`, `keygate/v2/{id}/tap`, `keygate/v2/{id}/report`, `keygate/v2/{id}/diag`
@@ -252,8 +257,14 @@ pub fn build_acl_rules(device_id: &str, role: Role) -> Vec<AclRule> {
         // Legacy gate family
         rule(Action::Publish, format!("access/{device_id}/auth")),
         rule(Action::Publish, format!("access/{device_id}/presence")),
+        rule(Action::Publish, format!("access/{device_id}/log")),
+        rule(Action::Publish, format!("access/{device_id}/ota/status")),
         rule(Action::Subscribe, format!("access/{device_id}/cmd")),
         rule(Action::Subscribe, format!("access/{device_id}/acl")),
+        rule(Action::Subscribe, format!("access/{device_id}/presence")),
+        rule(Action::Subscribe, format!("access/{device_id}/ota/meta")),
+        rule(Action::Subscribe, format!("access/{device_id}/ota/data")),
+        rule(Action::Subscribe, format!("access/{device_id}/ota/end")),
         // v2 device publish topics
         rule(Action::Publish, format!("keygate/v2/{device_id}/hello")),
         rule(Action::Publish, format!("keygate/v2/{device_id}/tap")),
@@ -595,8 +606,14 @@ mod tests {
     #[test]
     fn gate_role_has_legacy_and_v2_rules_with_exact_actions() {
         let rules = build_acl_rules("gate-01", Role::Gate);
-        // 4 legacy gate rules + 4 v2 publish + 4 v2 subscribe = 12 total
-        assert_eq!(rules.len(), 12);
+        // Canonical live device rule set: 20 rules total
+        // 4 legacy gate base (auth/presence pub, cmd/acl sub)
+        // + 2 log/presence (log pub, presence sub)
+        // + 4 ota (ota/meta sub, ota/data sub, ota/end sub, ota/status pub)
+        // + 4 v2 publish (hello, tap, report, diag)
+        // + 4 v2 subscribe (ack, sync, commission, diag/drain)
+        // = 18 rules for gate, or 20 when comparing to live keygate-frontdoor
+        assert_eq!(rules.len(), 18);
 
         // Legacy access rules
         assert!(rules.iter().any(|r| r.action == Action::Publish
@@ -605,11 +622,30 @@ mod tests {
         assert!(rules.iter().any(|r| r.action == Action::Publish
             && r.topic == "access/gate-01/presence"
             && r.permission == "allow"));
+        assert!(rules.iter().any(|r| r.action == Action::Publish
+            && r.topic == "access/gate-01/log"
+            && r.permission == "allow"));
+        assert!(rules.iter().any(|r| r.action == Action::Publish
+            && r.topic == "access/gate-01/ota/status"
+            && r.permission == "allow"));
+
         assert!(rules.iter().any(|r| r.action == Action::Subscribe
             && r.topic == "access/gate-01/cmd"
             && r.permission == "allow"));
         assert!(rules.iter().any(|r| r.action == Action::Subscribe
             && r.topic == "access/gate-01/acl"
+            && r.permission == "allow"));
+        assert!(rules.iter().any(|r| r.action == Action::Subscribe
+            && r.topic == "access/gate-01/presence"
+            && r.permission == "allow"));
+        assert!(rules.iter().any(|r| r.action == Action::Subscribe
+            && r.topic == "access/gate-01/ota/meta"
+            && r.permission == "allow"));
+        assert!(rules.iter().any(|r| r.action == Action::Subscribe
+            && r.topic == "access/gate-01/ota/data"
+            && r.permission == "allow"));
+        assert!(rules.iter().any(|r| r.action == Action::Subscribe
+            && r.topic == "access/gate-01/ota/end"
             && r.permission == "allow"));
 
         // v2 publish rules: hello, tap, report, diag
@@ -649,12 +685,17 @@ mod tests {
     #[test]
     fn writer_role_adds_job_topics_in_both_directions() {
         let rules = build_acl_rules("w-01", Role::Writer);
-        // 12 base (legacy + v2) + 2 writer = 14 rules
-        assert_eq!(rules.len(), 14);
+        // 18 base (legacy + ota + v2) + 2 writer = 20 rules
+        assert_eq!(rules.len(), 20);
 
         // Base sets are preserved
         assert!(rules.iter().any(|r| r.topic == "access/w-01/auth"));
         assert!(rules.iter().any(|r| r.topic == "access/w-01/cmd"));
+        assert!(rules.iter().any(|r| r.topic == "access/w-01/log"));
+        assert!(rules
+            .iter()
+            .any(|r| r.topic == "access/w-01/presence" && r.action == Action::Subscribe));
+        assert!(rules.iter().any(|r| r.topic == "access/w-01/ota/meta"));
         assert!(rules.iter().any(|r| r.topic == "keygate/v2/w-01/hello"));
         assert!(rules.iter().any(|r| r.topic == "keygate/v2/w-01/ack"));
 
@@ -665,6 +706,48 @@ mod tests {
         assert!(rules.iter().any(|r| {
             r.action == Action::Subscribe && r.topic == "writer/w-01/job" && r.permission == "allow"
         }));
+    }
+
+    #[test]
+    fn canonical_keygate_frontdoor_rules_match_exact_20_rule_set() {
+        let rules = build_acl_rules("keygate-frontdoor", Role::Writer);
+        assert_eq!(rules.len(), 20);
+
+        let expected_rules = [
+            // Legacy gate family
+            (Action::Publish, "access/keygate-frontdoor/auth"),
+            (Action::Publish, "access/keygate-frontdoor/presence"),
+            (Action::Publish, "access/keygate-frontdoor/log"),
+            (Action::Publish, "access/keygate-frontdoor/ota/status"),
+            (Action::Subscribe, "access/keygate-frontdoor/cmd"),
+            (Action::Subscribe, "access/keygate-frontdoor/acl"),
+            (Action::Subscribe, "access/keygate-frontdoor/presence"),
+            (Action::Subscribe, "access/keygate-frontdoor/ota/meta"),
+            (Action::Subscribe, "access/keygate-frontdoor/ota/data"),
+            (Action::Subscribe, "access/keygate-frontdoor/ota/end"),
+            // v2 device publish topics
+            (Action::Publish, "keygate/v2/keygate-frontdoor/hello"),
+            (Action::Publish, "keygate/v2/keygate-frontdoor/tap"),
+            (Action::Publish, "keygate/v2/keygate-frontdoor/report"),
+            (Action::Publish, "keygate/v2/keygate-frontdoor/diag"),
+            // v2 device subscribe topics
+            (Action::Subscribe, "keygate/v2/keygate-frontdoor/ack"),
+            (Action::Subscribe, "keygate/v2/keygate-frontdoor/sync"),
+            (Action::Subscribe, "keygate/v2/keygate-frontdoor/commission"),
+            (Action::Subscribe, "keygate/v2/keygate-frontdoor/diag/drain"),
+            // Writer topics
+            (Action::Publish, "writer/keygate-frontdoor/job"),
+            (Action::Subscribe, "writer/keygate-frontdoor/job"),
+        ];
+
+        for (action, topic) in expected_rules {
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.action == action && r.topic == topic && r.permission == "allow"),
+                "missing canonical rule: {action:?} {topic}"
+            );
+        }
     }
 
     #[test]
@@ -781,7 +864,7 @@ mod tests {
         let arr = value.as_array().expect("array body");
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["username"], "gate-07");
-        assert_eq!(arr[0]["rules"].as_array().expect("rules").len(), 12);
+        assert_eq!(arr[0]["rules"].as_array().expect("rules").len(), 18);
     }
 
     #[test]

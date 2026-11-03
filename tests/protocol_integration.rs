@@ -367,7 +367,8 @@ impl SimulatedDevice {
     /// Mirrors `keygate_store.rs:816-862` (store.compact()).
     pub fn compact(&mut self) -> bool {
         let orig_len = self.outbox.len();
-        self.outbox.retain(|rec| rec.tap_seq > self.outbox_acked_up_to);
+        self.outbox
+            .retain(|rec| rec.tap_seq > self.outbox_acked_up_to);
         self.outbox.len() < orig_len
     }
 
@@ -1042,7 +1043,12 @@ async fn outbox_flood_regression_and_post_reboot_convergence() {
         .expect("first unacked record");
     assert_eq!(seq1, 1);
     client
-        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, payload1)
+        .publish(
+            "keygate/v2/door-flood/report",
+            QoS::AtLeastOnce,
+            false,
+            payload1,
+        )
         .await
         .expect("pub report 1");
 
@@ -1069,7 +1075,12 @@ async fn outbox_flood_regression_and_post_reboot_convergence() {
         .expect("second unacked record (:125)");
     assert_eq!(seq2, 125, ":1 must be skipped, :125 selected next");
     client
-        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, payload2)
+        .publish(
+            "keygate/v2/door-flood/report",
+            QoS::AtLeastOnce,
+            false,
+            payload2,
+        )
         .await
         .expect("pub report 125");
 
@@ -1095,7 +1106,12 @@ async fn outbox_flood_regression_and_post_reboot_convergence() {
         .expect("third unacked record (:126)");
     assert_eq!(seq3, 126, ":126 selected next");
     client
-        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, payload3)
+        .publish(
+            "keygate/v2/door-flood/report",
+            QoS::AtLeastOnce,
+            false,
+            payload3,
+        )
         .await
         .expect("pub report 126");
 
@@ -1129,7 +1145,12 @@ async fn outbox_flood_regression_and_post_reboot_convergence() {
         .expect("reboot re-publishes :1");
     assert_eq!(reboot_seq1, 1);
     client
-        .publish("keygate/v2/door-flood/report", QoS::AtLeastOnce, false, reboot_p1)
+        .publish(
+            "keygate/v2/door-flood/report",
+            QoS::AtLeastOnce,
+            false,
+            reboot_p1,
+        )
         .await
         .expect("pub reboot report 1");
 

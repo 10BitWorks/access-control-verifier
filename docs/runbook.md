@@ -856,19 +856,21 @@ Execute the following steps sequentially on `10.7.1.106` (or via SSH as root):
    *Note*: On EMQX 6.2, editing `/etc/emqx/acl.conf` on disk alone was NOT observed to hot-reload authorization rules into runtime memory. The REST API manages the file authorization source authoritatively.
 
 3. **Update File Authorization Rules via REST (Swap `{allow, all}` with `{deny, all}`)**:
-   Update the file source rules so unauthenticated fall-through or unauthorized topics are denied:
+   Update the file source rules so unauthenticated fall-through or unauthorized topics are denied.
+   > **Confirmed Shape (EMQX 6.2.0 REST API)**: The PUT body **MUST retain `"type": "file"`**; stripping `type` fails with `400 missing_type_field`. Returns `204 No Content`. Verify via read-back of the last active rule.
    ```bash
    cat << 'EOF' > /tmp/s2_file_rules.json
    {
+     "type": "file",
      "enable": true,
      "rules": "{deny, all, subscribe, [\"$SYS/#\"]}.\n{deny, all, publish, [\"$SYS/#\"]}.\n%% S2 flip: default allow disabled; built_in_database rules govern authenticated principals\n{deny, all}."
    }
    EOF
 
-   curl -s -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+   curl -s -i -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
      -H "Content-Type: application/json" \
      -d @/tmp/s2_file_rules.json \
-     "${EMQX_BASE}/api/v5/authorization/sources/file" | jq .
+     "${EMQX_BASE}/api/v5/authorization/sources/file"
 
    # Read-back verification to confirm rules parsed cleanly and are live
    curl -s -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
@@ -876,14 +878,38 @@ Execute the following steps sequentially on `10.7.1.106` (or via SSH as root):
    ```
 
 4. **Enable Built-in Database Authentication on Port 1883**:
-   Enable the password-based authenticator:
+   Enable the password-based authenticator.
+   > **Confirmed Shape (EMQX 6.2.0 REST API)**: `PUT /api/v5/authentication/password_based%3Abuilt_in_database` requires the GET response payload **minus the `"id"` field** (leaving `id` present fails with `400 unknown_field`; stripping `mechanism`/`backend` fails with `400 missing_mechanism_field`), with `"enable": true`. Returns `204 No Content`.
    ```bash
-   curl -s -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+   # Fetch current config, strip id, set enable: true, and PUT back
+   curl -s -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
+     "${EMQX_BASE}/api/v5/authentication/password_based%3Abuilt_in_database" \
+     | jq 'del(.id) | .enable = true' > /tmp/s2_authn_enable.json
+
+   curl -s -i -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" \
      -H "Content-Type: application/json" \
-     -d '{"enable": true}' \
-     "${EMQX_BASE}/api/v5/authentication/password_based%3Abuilt_in_database" | jq .
+     -d @/tmp/s2_authn_enable.json \
+     "${EMQX_BASE}/api/v5/authentication/password_based%3Abuilt_in_database"
    ```
-   > **Note**: If the PUT requires the full configuration object on your EMQX build, merge the GET response with `"enable": true`.
+
+5. **Per-Principal Authorization Updates via REST (Built-in Database)**:
+   When updating rule sets for an existing principal (or updating credentials/rules post-seeding):
+   > **Confirmed Shape (EMQX 6.2.0 REST API)**:
+   > - Endpoint: `PUT /api/v5/authorization/sources/built_in_database/rules/users/{username}`
+   > - Body: Single envelope `{"username": "<username>", "rules": [...]}`.
+   > - Traps:
+   >   - `POST` on an existing user returns `409 Conflict`.
+   >   - Bare rules array `[...]` returns `400 required_field username`.
+   >   - Array-envelope `[{"username":...}]` returns `400 bad_array_index_keys` (array envelope is for creation-style `POST` only).
+
+> **CAUTIONARY NOTE (2026-11-03 01:00 Incident — Door Flap & Deny Action)**:
+> Following the S2 flip, `keygate-frontdoor` entered a 180s disconnect loop (the "bugle concert") while its physical uptime was completely continuous.
+> 
+> Root cause: the CLI-seeded ACL rule template was incomplete—missing `publish access/{id}/log`, `subscribe access/{id}/presence`, and the `access/{id}/ota/*` family. Because `access/{id}/log` publishes were denied, heartbeats never arrived. Because `access/{id}/presence` subscribe was denied, self-echo was lost, causing the firmware's pump offline check to break the MQTT session every 180s.
+> 
+> **Critical Broker Trap**: With global `deny_action: "ignore"`, denied QoS 1 publishes are **PUBACK'd by the broker and then silently dropped**—giving zero client-side socket or protocol error indication.
+> 
+> Always diff a seeded principal's rules against the device's actual topic census (its full publish and subscribe lists) before relying on them in production. Ensure every device has the full canonical 20-rule set.
 
 #### 6.4 Verification Ladder
 

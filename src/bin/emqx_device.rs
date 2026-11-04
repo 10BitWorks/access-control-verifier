@@ -50,7 +50,8 @@ Targets / topic sets:
                        access/{id}/ota/end,
                        keygate/v2/{id}/ack, keygate/v2/{id}/sync,
                        keygate/v2/{id}/commission, keygate/v2/{id}/diag/drain
-    writer  gate topics plus publish+subscribe writer/{id}/job
+    writer  gate topics plus publish+subscribe writer/{id}/job,
+            publish writer/{id}/claim, publish writer/{id}/done
     both    explicit gate+writer union (same topic set as writer)
 
     Commission hardening note (D3): keygate/v2/{id}/commission is SUBSCRIBE-ONLY
@@ -244,7 +245,7 @@ fn rule(action: Action, topic: String) -> AclRule {
 /// - Legacy access rules:
 ///     - Publish: `access/{id}/auth`, `access/{id}/presence`, `access/{id}/log`, `access/{id}/ota/status`
 ///     - Subscribe: `access/{id}/cmd`, `access/{id}/acl`, `access/{id}/presence`, `access/{id}/ota/meta`, `access/{id}/ota/data`, `access/{id}/ota/end`
-/// - Optional legacy writer rules: `writer/{id}/job` (pub + sub)
+/// - Optional legacy writer rules: `writer/{id}/job` (pub + sub), `writer/{id}/claim` (pub), `writer/{id}/done` (pub)
 /// - v2 device rules:
 ///     - Publish: `keygate/v2/{id}/hello`, `keygate/v2/{id}/tap`, `keygate/v2/{id}/report`, `keygate/v2/{id}/diag`
 ///     - Subscribe: `keygate/v2/{id}/ack`, `keygate/v2/{id}/sync`, `keygate/v2/{id}/commission`, `keygate/v2/{id}/diag/drain`
@@ -286,6 +287,8 @@ pub fn build_acl_rules(device_id: &str, role: Role) -> Vec<AclRule> {
     if matches!(role, Role::Writer | Role::Both) {
         rules.push(rule(Action::Publish, format!("writer/{device_id}/job")));
         rules.push(rule(Action::Subscribe, format!("writer/{device_id}/job")));
+        rules.push(rule(Action::Publish, format!("writer/{device_id}/claim")));
+        rules.push(rule(Action::Publish, format!("writer/{device_id}/done")));
     }
     rules
 }
@@ -683,10 +686,10 @@ mod tests {
     }
 
     #[test]
-    fn writer_role_adds_job_topics_in_both_directions() {
+    fn writer_role_adds_job_topics_in_both_directions_and_claim_done_pub() {
         let rules = build_acl_rules("w-01", Role::Writer);
-        // 18 base (legacy + ota + v2) + 2 writer = 20 rules
-        assert_eq!(rules.len(), 20);
+        // 18 base (legacy + ota + v2) + 4 writer (job pub/sub, claim pub, done pub) = 22 rules
+        assert_eq!(rules.len(), 22);
 
         // Base sets are preserved
         assert!(rules.iter().any(|r| r.topic == "access/w-01/auth"));
@@ -706,46 +709,76 @@ mod tests {
         assert!(rules.iter().any(|r| {
             r.action == Action::Subscribe && r.topic == "writer/w-01/job" && r.permission == "allow"
         }));
+
+        // Provisioning claim and done publish rules
+        assert!(rules.iter().any(|r| {
+            r.action == Action::Publish && r.topic == "writer/w-01/claim" && r.permission == "allow"
+        }));
+        assert!(rules.iter().any(|r| {
+            r.action == Action::Publish && r.topic == "writer/w-01/done" && r.permission == "allow"
+        }));
     }
 
     #[test]
-    fn canonical_keygate_frontdoor_rules_match_exact_20_rule_set() {
+    fn canonical_keygate_frontdoor_rules_match_exact_22_rule_set() {
+        // ACL sets derive from the contract table; the live broker set was wrong twice.
         let rules = build_acl_rules("keygate-frontdoor", Role::Writer);
-        assert_eq!(rules.len(), 20);
+        assert_eq!(rules.len(), 22);
 
-        let expected_rules = [
-            // Legacy gate family
-            (Action::Publish, "access/keygate-frontdoor/auth"),
-            (Action::Publish, "access/keygate-frontdoor/presence"),
-            (Action::Publish, "access/keygate-frontdoor/log"),
-            (Action::Publish, "access/keygate-frontdoor/ota/status"),
-            (Action::Subscribe, "access/keygate-frontdoor/cmd"),
-            (Action::Subscribe, "access/keygate-frontdoor/acl"),
-            (Action::Subscribe, "access/keygate-frontdoor/presence"),
-            (Action::Subscribe, "access/keygate-frontdoor/ota/meta"),
-            (Action::Subscribe, "access/keygate-frontdoor/ota/data"),
-            (Action::Subscribe, "access/keygate-frontdoor/ota/end"),
-            // v2 device publish topics
-            (Action::Publish, "keygate/v2/keygate-frontdoor/hello"),
-            (Action::Publish, "keygate/v2/keygate-frontdoor/tap"),
-            (Action::Publish, "keygate/v2/keygate-frontdoor/report"),
-            (Action::Publish, "keygate/v2/keygate-frontdoor/diag"),
-            // v2 device subscribe topics
-            (Action::Subscribe, "keygate/v2/keygate-frontdoor/ack"),
-            (Action::Subscribe, "keygate/v2/keygate-frontdoor/sync"),
-            (Action::Subscribe, "keygate/v2/keygate-frontdoor/commission"),
-            (Action::Subscribe, "keygate/v2/keygate-frontdoor/diag/drain"),
-            // Writer topics
-            (Action::Publish, "writer/keygate-frontdoor/job"),
-            (Action::Subscribe, "writer/keygate-frontdoor/job"),
-        ];
+        // Derive the expected device rules directly from docs/protocol-contract.md table.
+        // Every row where Publisher matches Device => Action::Publish
+        // Every row where Subscriber matches Device => Action::Subscribe
+        let contract_doc = include_str!("../../docs/protocol-contract.md");
+        let mut expected_rules = Vec::new();
 
-        for (action, topic) in expected_rules {
+        for line in contract_doc.lines() {
+            let line = line.trim();
+            if !line.starts_with('|')
+                || line.starts_with("| :---")
+                || line.starts_with("| Topic Pattern")
+            {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+            // Markdown table with leading/trailing | results in:
+            // cols[0] = "", cols[1] = Topic Pattern, cols[2] = Publisher, cols[3] = Subscriber, ...
+            if cols.len() < 4 {
+                continue;
+            }
+            let topic_pattern = cols[1].trim_matches('`');
+            let publisher = cols[2];
+            let subscriber = cols[3];
+
+            let topic = topic_pattern.replace("{id}", "keygate-frontdoor");
+
+            if publisher.contains("Device") {
+                expected_rules.push((Action::Publish, topic.clone()));
+            }
+            if subscriber.contains("Device") {
+                expected_rules.push((Action::Subscribe, topic.clone()));
+            }
+        }
+
+        let full_expected = expected_rules;
+        assert_eq!(full_expected.len(), 22);
+
+        for (action, topic) in &full_expected {
             assert!(
                 rules
                     .iter()
-                    .any(|r| r.action == action && r.topic == topic && r.permission == "allow"),
+                    .any(|r| r.action == *action && r.topic == *topic && r.permission == "allow"),
                 "missing canonical rule: {action:?} {topic}"
+            );
+        }
+
+        for r in &rules {
+            assert!(
+                full_expected
+                    .iter()
+                    .any(|(action, topic)| *action == r.action && *topic == r.topic),
+                "unexpected rule in device set: {:?} {}",
+                r.action,
+                r.topic
             );
         }
     }

@@ -23,8 +23,13 @@ Both v2 offline-first and legacy shadow topics are detailed below with publisher
 | `access/{id}/ota/end` | Host (`ota-push.py`) | Device (Firmware) | QoS 1 | JSON (`{"sha256": "..."}`) | Device checks whole-image SHA-256 and flips otadata marker before rebooting. | Rollback to previous firmware slot upon failure. |
 | `access/{id}/auth` | Device (Firmware) | Verifier | QoS 1 | JSON (Legacy auth request: UID, counter, SUN CMAC) | Verifier publishes grant or deny cmd to `access/{id}/cmd`. | **Legacy Actuation Failure**: In shadow mode, reader relies on `access/{id}/cmd` to pulse the door relay. If verifier does not respond, door remains locked. |
 | `access/{id}/cmd` | Verifier | Device (Firmware) | QoS 1 | JSON (`{"grant": bool, "pulse_ms": u32, "reason": str}`) | None (Device actuates relay). | Door fails to open for legacy auth or admin one-shot overrides. |
-| `access/{id}/presence` | Device (Firmware) | Verifier | QoS 1 (Retained) | Plaintext (`online` / `offline` via LWT) | None. | Verifier treats device as offline or online incorrectly. |
-| `access/{id}/acl` | Verifier | Retired / Purged | QoS 1 (Retained) | JSON (Legacy per-tag keys bundle) | **DEPRECATED & RETIRED (0.5.2)**: Must NEVER be published. | Per-tag key leakage across MQTT network. |
+| `access/{id}/presence` | Device (Firmware) | Verifier / Device (Self-Echo) | QoS 1 (Retained) | Plaintext (`online` / `offline` via LWT) | None. | Verifier treats device as offline or online incorrectly; missing self-echo triggers device session reset. |
+| `access/{id}/log` | Device (Firmware) | Verifier / Ops | QoS 0 | Plaintext diagnostic log line | None. | Heartbeats and diagnostic log stream lost. |
+| `access/{id}/ota/status` | Device (Firmware) | Host (`ota-push.py`) | QoS 1 | Plaintext (`awaiting {offset}`) | Host rewinds to offset. | OTA gap-hold protocol stalls. |
+| `writer/{id}/job` | Verifier / Device (Firmware) | Device (Firmware) | QoS 1 | JSON (`ProvisionJobPayload`) | Device claims job via `writer/{id}/claim`. | Provisioning jobs cannot be delivered to writer device. |
+| `writer/{id}/claim` | Device (Firmware) | Verifier | QoS 1 | JSON (`ClaimPayload`) | Verifier checks job validity and responds with arm/nack on `writer/{id}/job`. | Provisioning tap cannot claim armed job; enrollment fails. |
+| `writer/{id}/done` | Device (Firmware) | Verifier | QoS 1 | JSON (`DonePayload`) | Verifier completes job in database and commits new credential. | Enrolled card is never activated in database. |
+| `access/{id}/acl` | Verifier | Device (Firmware) / Retired (0.5.2) | QoS 1 (Retained) | JSON (Legacy per-tag keys bundle) | **DEPRECATED & RETIRED (0.5.2)**: Must NEVER be published by verifier; device maintains legacy subscribe rule for backward-compatibility. | Per-tag key leakage across MQTT network. |
 
 ---
 

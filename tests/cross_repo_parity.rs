@@ -263,3 +263,237 @@ fn test_full_chunk_sync_codec_vectors() {
     );
     assert_eq!(computed_crc, 0x1877018E);
 }
+
+/// Exhaustiveness Audit: Firm topic fixture enumerated from keygate-esp-access-devices
+///
+/// Every entry represents an MQTT topic constructed, published to, or subscribed to by
+/// the firmware in `keygate-esp-access-devices/src/node.rs`.
+/// File and line citations track the exact firmware source sites.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FirmwareMqttOp {
+    Publish {
+        topic_pattern: &'static str,
+        qos: u8,
+        retained: bool,
+        file_line: &'static str,
+        trigger: &'static str,
+    },
+    Subscribe {
+        topic_pattern: &'static str,
+        qos: u8,
+        file_line: &'static str,
+        trigger: &'static str,
+    },
+}
+
+pub const FIRMWARE_ENUMERATED_TOPICS: &[FirmwareMqttOp] = &[
+    // Publications:
+    FirmwareMqttOp::Publish {
+        topic_pattern: "access/{id}/auth",
+        qos: 0, // default minimq QoS0
+        retained: false,
+        file_line: "src/node.rs:1026,1573",
+        trigger: "Draining AUTH_OUTBOUND queue (legacy auth request)",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "access/{id}/presence",
+        qos: 1, // .qos(minimq::QoS::AtLeastOnce) on refresh, QoS0 default on initial with .retain()
+        retained: true,
+        file_line: "src/node.rs:1028,1332,1476",
+        trigger: "Initial connect online announcement and 60s periodic refresh",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "access/{id}/log",
+        qos: 0,
+        retained: false,
+        file_line: "src/node.rs:1029,1322,1552",
+        trigger: "Post-connect ring buffer flush (up to 12 lines) and live LOG_OUTBOUND drain",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "access/{id}/ota/status",
+        qos: 1,
+        retained: false,
+        file_line: "src/node.rs:1036,1786",
+        trigger: "OTA erase progress, completion, error, or gap hold (awaiting {written})",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "keygate/v2/{id}/hello",
+        qos: 1,
+        retained: false,
+        file_line: "src/node.rs:1039,1449",
+        trigger: "Post-connect greeting with roster_gen, key_versions, and outbox_depth",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "keygate/v2/{id}/tap",
+        qos: 1,
+        retained: false,
+        file_line: "src/node.rs:1040,1641",
+        trigger: "Consult tap request on NFC card read",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "keygate/v2/{id}/report",
+        qos: 1,
+        retained: false,
+        file_line: "src/node.rs:1041,1663,1740",
+        trigger: "Immediate decision outcome report or 100ms periodic WAL outbox flush",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "keygate/v2/{id}/diag",
+        qos: 0,
+        retained: false,
+        file_line: "src/node.rs:1038,1524",
+        trigger: "Non-destructive drain dump response triggered by diag/drain",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "writer/{id}/claim",
+        qos: 1,
+        retained: false,
+        file_line: "src/node.rs:1031,1595,1890",
+        trigger: "Wildcard tap claim request in ClaimWait state",
+    },
+    FirmwareMqttOp::Publish {
+        topic_pattern: "writer/{id}/done",
+        qos: 1,
+        retained: false,
+        file_line: "src/node.rs:1032,1619,1911",
+        trigger: "Provisioning job completion or explicit failure report",
+    },
+    // Subscriptions:
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "access/{id}/cmd",
+        qos: 0,
+        file_line: "src/node.rs:1027,1361",
+        trigger: "Inbound door unlock commands from verifier",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "access/{id}/presence",
+        qos: 0,
+        file_line: "src/node.rs:1028,1363",
+        trigger: "Self-echo liveness monitor in connectivity pump",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "access/{id}/ota/meta",
+        qos: 1,
+        file_line: "src/node.rs:1033,1365",
+        trigger: "Inbound OTA update metadata from ota-push.py",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "access/{id}/ota/data",
+        qos: 1,
+        file_line: "src/node.rs:1034,1366",
+        trigger: "Inbound OTA firmware binary data chunks",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "access/{id}/ota/end",
+        qos: 1,
+        file_line: "src/node.rs:1035,1367",
+        trigger: "Inbound OTA stream finalization trigger",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "keygate/v2/{id}/ack",
+        qos: 1,
+        file_line: "src/node.rs:1042,1368",
+        trigger: "Inbound consult ack or report ack from verifier",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "keygate/v2/{id}/sync",
+        qos: 1,
+        file_line: "src/node.rs:1043,1369",
+        trigger: "Inbound roster sync chunks or authoritative flip from verifier",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "keygate/v2/{id}/commission",
+        qos: 1,
+        file_line: "src/node.rs:1044,1370",
+        trigger: "Inbound master key commissioning payload from verifier",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "keygate/v2/{id}/diag/drain",
+        qos: 0,
+        file_line: "src/node.rs:1037,1364",
+        trigger: "Inbound trigger to dump diagnostic log ring",
+    },
+    FirmwareMqttOp::Subscribe {
+        topic_pattern: "writer/{id}/job",
+        qos: 0,
+        file_line: "src/node.rs:1030,1362",
+        trigger: "Inbound provisioning job or claim response",
+    },
+];
+
+#[test]
+fn protocol_contract_covers_entire_firmware_topic_enumeration() {
+    let contract_doc = include_str!("../docs/protocol-contract.md");
+    let mut contract_entries = Vec::new();
+
+    for line in contract_doc.lines() {
+        let line = line.trim();
+        if !line.starts_with('|') || line.starts_with("| :---") || line.starts_with("| Topic Pattern") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let topic_pattern = cols[1].trim_matches('`');
+        let publisher = cols[2];
+        let subscriber = cols[3];
+
+        if publisher.contains("Device") {
+            contract_entries.push(("publish", topic_pattern));
+        }
+        if subscriber.contains("Device") {
+            contract_entries.push(("subscribe", topic_pattern));
+        }
+    }
+
+    // Verify EVERY enumerated firmware topic is present in the contract
+    for op in FIRMWARE_ENUMERATED_TOPICS {
+        match op {
+            FirmwareMqttOp::Publish { topic_pattern, file_line, trigger, .. } => {
+                let found = contract_entries
+                    .iter()
+                    .any(|(dir, pat)| *dir == "publish" && *pat == *topic_pattern);
+                assert!(
+                    found,
+                    "Contract table missing publication row for topic: {topic_pattern} (cited at {file_line}, trigger: {trigger})"
+                );
+            }
+            FirmwareMqttOp::Subscribe { topic_pattern, file_line, trigger, .. } => {
+                let found = contract_entries
+                    .iter()
+                    .any(|(dir, pat)| *dir == "subscribe" && *pat == *topic_pattern);
+                assert!(
+                    found,
+                    "Contract table missing subscription row for topic: {topic_pattern} (cited at {file_line}, trigger: {trigger})"
+                );
+            }
+        }
+    }
+
+    // Flag any contract entries not present in active firmware enumeration
+    let mut stale_or_aspirational = Vec::new();
+    for (dir, topic_pattern) in &contract_entries {
+        let found = FIRMWARE_ENUMERATED_TOPICS.iter().any(|op| match op {
+            FirmwareMqttOp::Publish { topic_pattern: p, .. } => *dir == "publish" && p == topic_pattern,
+            FirmwareMqttOp::Subscribe { topic_pattern: p, .. } => *dir == "subscribe" && p == topic_pattern,
+        });
+        if !found {
+            stale_or_aspirational.push((*dir, *topic_pattern));
+        }
+    }
+
+    // Expect exactly 2 deprecated / backward-compatibility rows:
+    // 1. `access/{id}/acl` (Subscribe: retired in 0.5.2, maintained for backward-compatibility in EMQX ACLs)
+    // 2. `writer/{id}/job` (Publish: verifier EMQX ACL rule allows publish, but firmware only subscribes)
+    assert_eq!(
+        stale_or_aspirational,
+        vec![
+            ("publish", "writer/{id}/job"),
+            ("subscribe", "access/{id}/acl"),
+        ],
+        "Unexpected delta between contract table and firmware enumeration: {:?}",
+        stale_or_aspirational
+    );
+}
+

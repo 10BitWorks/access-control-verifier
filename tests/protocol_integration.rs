@@ -390,12 +390,19 @@ impl SimulatedDevice {
             }
         }
 
-        // 3. Mark outbox WAL record acknowledged if matching tap_id (node.rs:1931-1943)
+        // 3. Advance outbox watermark ONLY on unambiguous report acks (node.rs:2133-2146)
         // tap_id format: "<device_id>:<seq-decimal>"
-        if let Some(pos) = ack.tap_id.find(':') {
-            if let Ok(seq) = ack.tap_id[pos + 1..].parse::<u64>() {
-                if seq > self.outbox_acked_up_to {
-                    self.outbox_acked_up_to = seq;
+        // Verifier 0.5.3+: report acks carry entry=None + counter_floor=0; consult
+        // verdict acks ALWAYS carry an entry — including late ones arriving after the
+        // pending consult slot timed out (pending_consult_tap_id == None). The payload
+        // discriminator is timing-immune where the `matched`-flag check was race-prone
+        // (production incident 2026-11-14: late consult acks orphaned offline records).
+        if ack.entry.is_none() && ack.counter_floor == 0 {
+            if let Some(pos) = ack.tap_id.find(':') {
+                if let Ok(seq) = ack.tap_id[pos + 1..].parse::<u64>() {
+                    if seq > self.outbox_acked_up_to {
+                        self.outbox_acked_up_to = seq;
+                    }
                 }
             }
         }
@@ -1179,4 +1186,200 @@ async fn outbox_flood_regression_and_post_reboot_convergence() {
 
     spawned.presence_task.abort();
     spawned.acl_task.abort();
+}
+
+/// Scenario: `consult_ack_does_not_advance_outbox_watermark`
+/// Device appends offline record A (local grant :100).
+/// Later, online tap B performs a consult with tap_id :101 and receives a consult ack.
+/// The consult ack must NOT advance the outbox flush watermark past record A (:100).
+/// Record A must remain first-unacked and advance only when A's report ack arrives.
+#[tokio::test]
+async fn consult_ack_does_not_advance_outbox_watermark() {
+    let broker = start_broker();
+    let (store, _db) = build_store("door-consult-watermark", 1);
+    let master = Key::from_hex(MASTER_HEX).expect("master key");
+
+    let spawned = spawn(
+        &MqttConfig {
+            host: "127.0.0.1".to_string(),
+            port: broker.port,
+            tls: false,
+            username: None,
+            password: None,
+            client_id: "verifier-consult-watermark-test".to_string(),
+        },
+        Arc::clone(&store),
+        master.clone(),
+    );
+
+    let (client, mut eventloop) =
+        AsyncClient::new(client_options(broker.port, "sim-device-consult-wm"), 16);
+    client
+        .subscribe("keygate/v2/door-consult-wm/ack", QoS::AtLeastOnce)
+        .await
+        .expect("sub ack");
+    wait_for_suback(&mut eventloop).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mut device = SimulatedDevice::new("door-consult-wm");
+
+    // 1. Device records offline tap A (local grant at seq :100)
+    device.outbox.push_back(OutboxRecord {
+        tap_seq: 100,
+        uid: [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        counter: 1000,
+        decision: "granted".to_string(),
+        reason: "granted".to_string(),
+        key_version: Some(1),
+    });
+
+    assert_eq!(device.outbox_acked_up_to, 0);
+    let (head_seq, _) = device
+        .build_head_flush_payload()
+        .expect("offline record 100 must be pending flush");
+    assert_eq!(head_seq, 100);
+
+    // 2. Online tap B arrives (seq :101), issues consult with tap_id "door-consult-wm:101"
+    let uid_b = [0x04, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
+    let counter_b = 100u32;
+    let tap_counter_b = TapCounter::from_u32(counter_b);
+    let cmac_b = cmac_for(&master, &Uid(uid_b), &tap_counter_b);
+
+    let (tap_b_id, consult_payload) =
+        device.build_consult_payload(101, &uid_b, counter_b, &cmac_b.0);
+    assert_eq!(device.pending_consult_tap_id, Some(tap_b_id.clone()));
+
+    client
+        .publish(
+            "keygate/v2/door-consult-wm/tap",
+            QoS::AtLeastOnce,
+            false,
+            consult_payload,
+        )
+        .await
+        .expect("pub consult tap");
+
+    // Wait for verifier to issue consult ack on keygate/v2/door-consult-wm/ack
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_consult_ack = false;
+    while tokio::time::Instant::now() < deadline {
+        let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
+        if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
+            if p.topic == "keygate/v2/door-consult-wm/ack" {
+                let ack = device.on_ack_received(&p.payload, 1500).expect("ack parsed");
+                assert_eq!(ack.tap_id, tap_b_id);
+                got_consult_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(got_consult_ack, "expected consult ack for tap B");
+
+    // CRITICAL INVARIANT: The consult ack for :101 must NOT have advanced the outbox watermark!
+    assert_eq!(
+        device.outbox_acked_up_to, 0,
+        "consult ack for :101 must not advance outbox watermark past offline record :100"
+    );
+    let (unacked_seq, flush_payload) = device
+        .build_head_flush_payload()
+        .expect("offline record 100 must still be head unacked");
+    assert_eq!(unacked_seq, 100, "record 100 must still be head of outbox");
+
+    // 3. Now flush offline record A (:100) via report
+    client
+        .publish(
+            "keygate/v2/door-consult-wm/report",
+            QoS::AtLeastOnce,
+            false,
+            flush_payload,
+        )
+        .await
+        .expect("publish report flush for 100");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_report_ack = false;
+    while tokio::time::Instant::now() < deadline {
+        let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
+        if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
+            if p.topic == "keygate/v2/door-consult-wm/ack" {
+                let ack = device.on_ack_received(&p.payload, 1600).expect("ack parsed");
+                if ack.tap_id == "door-consult-wm:100" {
+                    got_report_ack = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_report_ack, "expected report ack for tap A (:100)");
+
+    // Only report ack advances outbox_acked_up_to to 100
+    assert_eq!(
+        device.outbox_acked_up_to, 100,
+        "report ack must advance outbox watermark to 100"
+    );
+    assert!(
+        device.build_head_flush_payload().is_none(),
+        "all outbox records now acked"
+    );
+
+    spawned.presence_task.abort();
+    spawned.acl_task.abort();
+}
+
+/// Scenario: `late_consult_ack_after_pending_clear_does_not_advance_watermark`
+///
+/// Regression (2026-11-14 production incident): a consult-verdict ack arriving
+/// AFTER the device's 500ms consult timeout cleared the pending slot used to
+/// fall into the report-ack branch (old `!matched` guard) and orphan every
+/// pending offline record <= its seq. The payload discriminator
+/// (entry.is_none() && counter_floor == 0) is timing-immune: a populated-entry
+/// ack must never advance the watermark, pending slot or not.
+#[tokio::test]
+async fn late_consult_ack_after_pending_clear_does_not_advance_watermark() {
+    let mut device = SimulatedDevice::new("door-race");
+
+    // One offline record pending at :100 (e.g. an offline local grant)
+    device.outbox.push_back(OutboxRecord {
+        tap_seq: 100,
+        uid: [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+        counter: 1000,
+        decision: "granted".to_string(),
+        reason: "granted".to_string(),
+        key_version: Some(1),
+    });
+    assert!(
+        device.pending_consult_tap_id.is_none(),
+        "no pending consult — slot expired (the race precondition)"
+    );
+
+    // LATE consult ack for :101 (populated entry) arriving after the pending slot cleared
+    let late_consult_ack = r#"{"tap_id":"door-race:101","entry":{"uid":"04112233445566","status":"active","active_until":null,"key_version":1,"entry_gen":1,"global_counter":5},"counter_floor":5,"time_s":1700000000}"#;
+    let ack = device
+        .on_ack_received(late_consult_ack.as_bytes(), 1500)
+        .expect("late consult ack parses");
+    assert!(ack.entry.is_some(), "sanity: consult-shaped ack carries an entry");
+
+    // CRITICAL: watermark must NOT have advanced past the offline record
+    assert_eq!(
+        device.outbox_acked_up_to, 0,
+        "late consult ack must not orphan offline record :100"
+    );
+    let (seq, _) = device
+        .build_head_flush_payload()
+        .expect("offline record :100 still flushable");
+    assert_eq!(seq, 100);
+
+    // Report ack for :100 (entry=None + counter_floor=0) DOES advance
+    let report_ack = r#"{"tap_id":"door-race:100","entry":null,"counter_floor":0,"time_s":1700000001}"#;
+    device
+        .on_ack_received(report_ack.as_bytes(), 1600)
+        .expect("report ack parses");
+    assert_eq!(
+        device.outbox_acked_up_to, 100,
+        "report ack advances watermark to :100"
+    );
+    assert!(
+        device.build_head_flush_payload().is_none(),
+        "outbox fully acked after report ack"
+    );
 }

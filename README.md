@@ -63,3 +63,20 @@ docker compose up -d
 ```bash
 cargo build --release
 ```
+
+## Member Identity & Portal Sessions
+
+- **Identity is the Authentik `pk`.** Every `member_key` (members, tags,
+  jobs, overrides, audit_log) is the Authentik user primary key as a decimal
+  string — the one identifier Authentik never changes. `members.username`
+  is display-only; renaming a user never orphans a tag. The OIDC provider's
+  *Sub mode* must be **"Based on user ID"** so the ID token `sub` is the pk
+  (there is a REST fallback while it is not). Databases from before 0.6.0
+  are remapped automatically at startup; see the runbook.
+- **No sign-in card.** Any page that needs a session (`/me`, `/admin`)
+  redirects straight into the Authentik flow, so a member with a live
+  Authentik session lands on the page without clicking anything.
+- **Durable sessions.** `SESSION_LIFETIME_HOURS` (default 720) slides: a
+  visit past half-life re-issues the cookie. Sessions carrying `ADMIN_ROLE`
+  use `ADMIN_SESSION_LIFETIME_HOURS` (default 12). Logout shows a
+  signed-out page rather than bouncing back in.

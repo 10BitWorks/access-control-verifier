@@ -201,9 +201,10 @@ Curl equivalent (uses the same admin middleware as `/v1/jobs` on the writer
 API — see below):
 
 ```bash
+# member_key is the member's Authentik pk (admin UI → Members → "Authentik ID")
 curl -H "Authorization: Bearer $ADMIN_BEARER_TOKEN" \
      -H 'Content-Type: application/json' \
-     -d '{"member_key":"<member>","device_id":"keygate1","ttl_secs":120}' \
+     -d '{"member_key":"<authentik pk>","device_id":"keygate1","ttl_secs":120}' \
      http://<verifier>/admin/api/jobs
 ```
 
@@ -274,7 +275,8 @@ The access verifier includes a self-service NFC key portal (`/me`) with Authenti
 - `AUTHENTIK_CLIENT_SECRET`: Confidential OAuth2/OIDC Client Secret.
 - `PUBLIC_URL`: Publicly accessible base URL for the portal (e.g. `https://keys.10bitworks.org`). Redirect URI registered in Authentik must be `{PUBLIC_URL}/auth/callback`. Cookie `Secure` attribute is set when `PUBLIC_URL` begins with `https://`.
 - `SESSION_SECRET`: Secret key for HMAC-SHA256 signing of the `keygate_session` JWT cookie.
-- `SESSION_LIFETIME_HOURS`: Cookie session duration in hours (defaults to `12`).
+- `SESSION_LIFETIME_HOURS`: Member session window in hours (defaults to `720` = 30 days). **Sliding**: any authenticated request past half the window re-issues the cookie, so a member who visits regularly is never signed out while an idle one still expires. Before 0.6.0 this was a flat 12 hours, which is why returning members kept hitting a sign-in card although Authentik still had a session.
+- `ADMIN_SESSION_LIFETIME_HOURS` (0.6.0+): window for sessions that carry `ADMIN_ROLE` (defaults to `12`), same sliding rule. Keeps a revoked admin role from mattering for weeks. Role changes (grant *or* revoke) only land on the next sign-in — sign out and back in to pick one up.
 - `ADMIN_ROLE`: Authentik role or group name granting access to the `/admin` dashboard (defaults to `Onboarder`).
 - `SLACK_WEBHOOK_URL` (optional): Slack incoming-webhook URL. When set, a
   member-reported lost key (SUN tap page → "Report Lost Key") posts an alert
@@ -291,7 +293,16 @@ If OIDC environment variables are unset, portal routes render a "not configured"
 4. **Scopes & Claims**:
    - `openid`, `profile`, `email`, **`roles`** (0.3.4+: the `roles` scope must
      be requested for the `KeyGate Roles` scope mapping to run at all).
-   - `preferred_username` claim in ID token matching `members.member_key`.
+   - **Sub mode: "Based on user ID"** (`sub_mode = user_id`, 0.6.0+). The ID
+     token `sub` must be the user's numeric `pk`; that is the member identity
+     every roster row, tag, job and audit entry is keyed by. Set it on the
+     provider (Authentik → Applications → Providers → KeyGate Portal →
+     *Sub mode*), or `PATCH /api/v3/providers/oauth2/<pk>/ {"sub_mode":"user_id"}`.
+     Until it is set, the callback resolves `preferred_username` → `pk`
+     through the REST API (`AUTHENTIK_TOKEN`) so sign-in keeps working; if
+     that lookup is impossible the callback answers 400 with the fix in the
+     message. Never set it back to "Based on the username": usernames change.
+   - `preferred_username` claim in ID token — display only, never a key.
    - `roles` (or `groups`) array claim in ID token. The `KeyGate Roles` scope
      mapping must use `request.user.all_roles()` (direct + group-inherited
      roles). `request.user.ak_roles` does not exist in authentik 2026.x — a
@@ -301,11 +312,37 @@ If OIDC environment variables are unset, portal routes render a "not configured"
 5. **Admin Access**:
    - Users with `ADMIN_ROLE` (default `Onboarder`) in their `roles` or `groups` array can access `/admin` and `/admin/api/*` directly via browser session without needing a separate `ADMIN_BEARER_TOKEN`.
    - Logged-in non-admin sessions hitting `/admin` receive a 403 Forbidden page rather than an authentication loop.
-   - Signed-out requests to `/admin` (non-API paths) redirect to `/` (0.3.6+).
+   - Signed-out requests to `/admin` (non-API paths) redirect to
+     `/auth/login?next=/admin` (0.6.0+; earlier releases sent them to `/`),
+     so an admin with a live Authentik session lands straight back on
+     `/admin`. `/admin/api/*` keeps its JSON 401.
 
 ### User Flow & Provisioning Policy
 
 - **Self-service URL**: `GET /` redirects to `GET /me`.
+- **Automatic sign-in (0.6.0+)**: `GET /me` without a valid session
+  redirects to `GET /auth/login`, which starts the Authentik flow. With a
+  live Authentik session the whole thing is one transparent bounce back to
+  `/me` — there is no "Sign in for Key Card Access" card any more. `/me` is
+  only ever rendered for a valid session (`Cache-Control: no-store`). The
+  button, where one exists (Unrecognized Key page, signed-out page), reads
+  **"Sign in"**.
+- **Sign-in loop guard**: `/auth/login` counts consecutive starts in the
+  `keygate_oidc_attempts` cookie (60 s window). A browser that drops the flow
+  or session cookie would otherwise loop `/me` → Authentik →
+  `/auth/callback` → `/auth/login` forever; after 3 bounces it gets a
+  "Sign-in is not completing" page instead (check that cookies are allowed
+  for the portal host and that the clock is sane). A successful callback
+  clears the counter.
+- **Post-login destination**: `/auth/login?next=<same-origin path>` is
+  honoured by the callback (used by `/admin`). Only paths starting with `/`
+  are accepted — no `//host`, no backslashes, nothing under `/auth/`;
+  everything else falls back to `/me`.
+- **Logout** (`POST /auth/logout`) clears the session cookie and redirects
+  to `/auth/signed-out`, a static page with a **Sign in** button. It
+  deliberately does not land on `/me`, which would start the Authentik flow
+  and sign the user straight back in. Logging out of Authentik itself is
+  separate (Authentik → user menu → Sign out).
 - **Roster sync on first login** (0.3.6+): the OIDC callback runs a full
   Authentik sync cycle whenever the logging-in user has no roster row, so new
   members can provision immediately instead of waiting for the hourly sync.
@@ -367,7 +404,9 @@ Authentik group, which reads as a lapsed membership), not `unknown_member`.
   tag in `compose.yaml` → `docker compose pull && docker compose up -d` → wait
   for `(healthy)` in `docker ps`.
 - **Current image**: `0.4.1` (SUN tap landing + lost-key reporting, admin
-  Blueprint restyle, roster sync on first login, phone sync).
+  Blueprint restyle, roster sync on first login, phone sync). 0.6.0 adds
+  pk-keyed member identity (automatic migration), automatic sign-in and
+  sliding 30-day sessions — see "Member identity" below before upgrading.
 
 ### OIDC gotchas
 
@@ -382,6 +421,46 @@ Authentik group, which reads as a lapsed membership), not `unknown_member`.
   default flow; password login only exists in the `admin-login` flow
   (policy-gated). For E2E testing, use a test user in `authentik Admins` +
   `admin-login` flow, then remove the membership.
+
+### Member identity: Authentik `pk` (0.6.0+)
+
+Members used to be linked by Authentik **username**; usernames change, and a
+rename silently orphaned the member's tag (the roster gained a new row, the
+tag kept pointing at the old key and read as `expired_membership`). Every
+`member_key` — `members`, `tags`, `jobs`, `overrides`, `audit_log` — is now
+the Authentik user **`pk`** (decimal string). `members.username` is kept for
+display and is never a key. The admin UI resolves pk → "Display Name
+(username)" client-side; the self-service portal shows the username.
+
+**Upgrade procedure (one-time, automatic):**
+
+1. **Back up the database** (see Backup and Restore) — the migration rewrites
+   rows in place.
+2. **Set the provider's Sub mode** to "Based on user ID" (see Scopes &
+   Claims). Sign-in works without it via the REST fallback, but set it anyway.
+3. Deploy the 0.6.0+ image (`docker compose pull && docker compose up -d`).
+   On startup the verifier detects the legacy scheme
+   (`config.member_key_scheme = username`, derived from username-less
+   roster rows), lists **every** Authentik user (`/api/v3/core/users/`, no
+   group filter — ex-members' tags must remap too) and rewrites all five
+   tables plus the marker in **one transaction**. The log line is
+   `member_key migration to pk complete: … remapped members=… tags=…`.
+   Rows for users Authentik has deleted stay username-keyed (`unmapped`)
+   and read as ex-members; the next sync cycle drops their roster row.
+4. **Fail-closed**: if Authentik is unreachable the verifier logs
+   `member_key migration to pk failed` and exits(1) so the container
+   restarts and retries — it never serves a half-remapped database. The
+   roster sync likewise refuses to write pk-keyed rows while the marker
+   says `username`.
+5. Verify: `SELECT value FROM config WHERE key='member_key_scheme'` → `pk`,
+   and `SELECT member_key, username FROM members LIMIT 5` shows numeric keys.
+   Existing browser sessions (username-keyed JWTs) are rejected once and
+   their owners re-signed-in automatically.
+
+**Operator-facing APIs** (`POST /admin/api/tags/enroll`, `POST
+/admin/api/jobs`, `POST /v1/jobs`, `POST /admin/api/overrides`) take
+`member_key` = the pk. Look it up in the admin UI's Members table
+("Authentik ID" column) or `GET /admin/api/members`.
 
 ## Relocation Checklist
 

@@ -105,9 +105,7 @@ async fn auth_middleware(
     }
 
     // 5. Check OIDC Portal session cookie
-    let session_secret = env::var("SESSION_SECRET")
-        .unwrap_or_else(|_| "insecure-dev-session-secret-change-me".to_string());
-    let admin_role = env::var("ADMIN_ROLE").unwrap_or_else(|_| "Onboarder".to_string());
+    let settings = crate::portal::SessionSettings::from_env();
 
     if let Some(cookie_hdr) = headers.get(axum::http::header::COOKIE) {
         if let Ok(cookie_str) = cookie_hdr.to_str() {
@@ -116,16 +114,29 @@ async fn auth_middleware(
                 if let Some(val) =
                     cookie.strip_prefix(&format!("{}=", crate::portal::SESSION_COOKIE_NAME))
                 {
-                    if let Some(principal) =
-                        crate::portal::verify_session_token(val, &session_secret, &admin_role)
+                    if let Some(claims) =
+                        crate::portal::decode_session_token(val, &settings.session_secret)
                     {
+                        let principal = claims.principal(&settings.admin_role);
                         if principal.is_admin() {
-                            return next.run(req).await;
+                            // Sliding renewal (same policy as /me): an admin
+                            // session past half-life gets a fresh cookie.
+                            let renewed = crate::portal::renewed_session_cookie(&settings, &claims)
+                                .and_then(|c| {
+                                    c.to_string().parse::<axum::http::HeaderValue>().ok()
+                                });
+                            let mut response = next.run(req).await;
+                            if let Some(hdr) = renewed {
+                                response
+                                    .headers_mut()
+                                    .append(axum::http::header::SET_COOKIE, hdr);
+                            }
+                            return response;
                         } else {
                             tracing::warn!(
                                 username = %principal.username,
                                 roles = ?principal.roles,
-                                expected_role = %admin_role,
+                                expected_role = %settings.admin_role,
                                 "Admin access denied: user lacks required admin role"
                             );
                             // Logged-in non-admin gets a styled 403 on HTML or JSON error on API
@@ -157,10 +168,11 @@ async fn auth_middleware(
         }
     }
 
-    // No valid session at all: send browsers to the portal root (sign-in card),
-    // keep JSON errors for the fetch-based admin API.
+    // No valid session at all: send browsers straight into sign-in (a live
+    // Authentik session bounces them right back to /admin), keep JSON
+    // errors for the fetch-based admin API.
     if !req.uri().path().starts_with("/admin/api") {
-        return axum::response::Redirect::to("/").into_response();
+        return axum::response::Redirect::to("/auth/login?next=/admin").into_response();
     }
 
     (

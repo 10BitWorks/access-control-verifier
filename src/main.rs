@@ -2,6 +2,7 @@ use access_control_verifier::api::{AppState, NoopSink};
 use access_control_verifier::app;
 use access_control_verifier::crypto::Key;
 use access_control_verifier::store::Store;
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use std::env;
 use std::process;
@@ -68,6 +69,37 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let store_arc = Arc::new(Mutex::new(store));
+
+    // One-shot identity migration. Databases written before 0.6.0 key every
+    // `member_key` by Authentik *username*; this release keys by the stable
+    // user `pk`. Fail-closed on purpose: once the roster sync writes
+    // pk-keyed rows next to username-keyed tags, every tag reads as an
+    // ex-member and doors deny. Restarting (restart: unless-stopped) retries.
+    if !store_arc
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?
+        .member_keys_are_pk()
+    {
+        eprintln!("member_key scheme is 'username': migrating roster, tags, jobs, overrides and audit rows to Authentik pk");
+        let sync_cfg = access_control_verifier::sync::SyncConfig::from_env().context(
+            "AUTHENTIK_URL and AUTHENTIK_TOKEN are required to migrate member keys to pk",
+        )?;
+        anyhow::ensure!(
+            sync_cfg.is_enabled(),
+            "AUTHENTIK_TOKEN must be a real token to migrate member keys to pk"
+        );
+        let stats = access_control_verifier::sync::migrate_member_keys_to_pk(
+            Arc::clone(&store_arc),
+            &sync_cfg,
+        )
+        .await
+        .context("member_key migration to pk failed; fix Authentik reachability and restart")?;
+        let m = stats.migration;
+        println!(
+            "member_key migration to pk complete: {} users known, remapped members={} tags={} jobs={} overrides={} audit={}, unmapped (deleted users)={}",
+            stats.users_seen, m.members, m.tags, m.jobs, m.overrides, m.audit_log, m.unmapped_members
+        );
+    }
 
     let jobs: Arc<dyn access_control_verifier::writer::JobPublisher>;
     let sink: Arc<dyn access_control_verifier::api::DecisionSink>;

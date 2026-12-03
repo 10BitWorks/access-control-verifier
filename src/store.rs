@@ -215,7 +215,134 @@ impl Store {
             conn.execute("ALTER TABLE audit_log ADD COLUMN member_key TEXT", [])?;
         }
 
+        // v0.6.0: members.username TEXT. `member_key` is now the Authentik
+        // primary key (`pk`, stable across username changes); the mutable
+        // username is kept alongside for display only.
+        let has_username: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('members') WHERE name = 'username')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_username {
+            conn.execute("ALTER TABLE members ADD COLUMN username TEXT", [])?;
+        }
+
+        // v0.6.0: member identity scheme marker. Databases written before
+        // this release key every `member_key` by Authentik username; the
+        // startup migration (`sync::migrate_member_keys_to_pk`) remaps them
+        // to `pk` and flips the marker. The marker is what makes the remap
+        // idempotent: a value that already looks numeric is never "migrated
+        // again". Fresh databases start on `pk`; a legacy database is
+        // detected by its username-less authentik rows.
+        let scheme: Option<String> = conn
+            .query_row(
+                "SELECT value FROM config WHERE key = 'member_key_scheme'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if scheme.is_none() {
+            let legacy_rows: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM members
+                 WHERE source = 'authentik' AND (username IS NULL OR username = '')",
+                [],
+                |row| row.get(0),
+            )?;
+            let scheme = if legacy_rows > 0 {
+                MEMBER_KEY_SCHEME_USERNAME
+            } else {
+                MEMBER_KEY_SCHEME_PK
+            };
+            conn.execute(
+                "INSERT INTO config (key, value) VALUES ('member_key_scheme', ?1)",
+                params![scheme],
+            )?;
+        }
+
         Ok(())
+    }
+
+    /// Which value `member_key` columns hold: [`MEMBER_KEY_SCHEME_PK`]
+    /// (Authentik `pk`) or [`MEMBER_KEY_SCHEME_USERNAME`] (pre-0.6.0 rows
+    /// that still need `sync::migrate_member_keys_to_pk`).
+    pub fn member_key_scheme(&self) -> Option<String> {
+        self.get_config("member_key_scheme")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+    }
+
+    /// True once every `member_key` is an Authentik `pk`.
+    pub fn member_keys_are_pk(&self) -> bool {
+        self.member_key_scheme().as_deref() == Some(MEMBER_KEY_SCHEME_PK)
+    }
+
+    /// One-shot migration from username-keyed to pk-keyed `member_key`
+    /// values. `username_to_pk` maps every Authentik username to its `pk`
+    /// (decimal string). All five tables and the scheme marker are rewritten
+    /// in a single transaction, so a mid-way failure leaves the database
+    /// exactly as it was. Rows whose `member_key` is not in the map (users
+    /// deleted from Authentik) are left untouched and counted.
+    ///
+    /// No-op when the scheme marker is already `pk`.
+    pub fn remap_member_keys_to_pk(
+        &mut self,
+        username_to_pk: &std::collections::HashMap<String, String>,
+    ) -> rusqlite::Result<MemberKeyMigration> {
+        if self.member_keys_are_pk() {
+            return Ok(MemberKeyMigration::default());
+        }
+        let tx = self.conn.transaction()?;
+        let mut migration = MemberKeyMigration::default();
+        // Order matters for `members`: rename in two steps (username →
+        // temp → pk) would be needed only if a username collides with
+        // another user's pk string, which Authentik's unique usernames make
+        // impossible in practice; a collision surfaces as a PK violation
+        // and rolls the whole migration back.
+        for (username, pk) in username_to_pk {
+            migration.members += tx.execute(
+                "UPDATE members SET member_key = ?1, username = ?2
+                 WHERE member_key = ?2 AND source = 'authentik'",
+                params![pk, username],
+            )?;
+            migration.tags += tx.execute(
+                "UPDATE tags SET member_key = ?1 WHERE member_key = ?2",
+                params![pk, username],
+            )?;
+            migration.jobs += tx.execute(
+                "UPDATE jobs SET member_key = ?1 WHERE member_key = ?2",
+                params![pk, username],
+            )?;
+            migration.overrides += tx.execute(
+                "UPDATE overrides SET member_key = ?1 WHERE member_key = ?2",
+                params![pk, username],
+            )?;
+            migration.audit_log += tx.execute(
+                "UPDATE audit_log SET member_key = ?1 WHERE member_key = ?2",
+                params![pk, username],
+            )?;
+        }
+
+        // Anything still username-keyed belongs to a user Authentik no
+        // longer knows. Roster rows like that are ex-members the next sync
+        // cycle would delete anyway; tags/audit keep their stale key (the
+        // tag reads as `expired_membership`, which is the right answer for
+        // a deleted user).
+        migration.mapped_users = username_to_pk.len();
+        migration.unmapped_members = tx.query_row(
+            "SELECT COUNT(*) FROM members
+             WHERE source = 'authentik' AND (username IS NULL OR username = '')",
+            [],
+            |row| row.get(0),
+        )?;
+
+        tx.execute(
+            "INSERT INTO config (key, value) VALUES ('member_key_scheme', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![MEMBER_KEY_SCHEME_PK],
+        )?;
+        tx.commit()?;
+        Ok(migration)
     }
 
     pub fn enroll_tag(
@@ -579,16 +706,21 @@ impl Store {
             .optional()
     }
 
-    /// Roster contact for a member: display name plus phone (when synced).
-    pub fn member_contact(
-        &self,
-        member_key: &str,
-    ) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    /// Roster contact for a member: display name, username and phone (when
+    /// synced). Username is the fallback label — `member_key` is an opaque
+    /// Authentik `pk` and must never be shown to people.
+    pub fn member_contact(&self, member_key: &str) -> rusqlite::Result<Option<MemberContact>> {
         self.conn
             .query_row(
-                "SELECT display_name, phone FROM members WHERE member_key = ?1",
+                "SELECT display_name, username, phone FROM members WHERE member_key = ?1",
                 params![member_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok(MemberContact {
+                        display_name: row.get(0)?,
+                        username: row.get(1)?,
+                        phone: row.get(2)?,
+                    })
+                },
             )
             .optional()
     }
@@ -946,7 +1078,7 @@ impl Store {
 
     pub fn list_members(&self) -> rusqlite::Result<Vec<MemberInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT member_key, display_name, active_until, source
+            "SELECT member_key, display_name, active_until, source, username
              FROM members ORDER BY member_key",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -955,6 +1087,7 @@ impl Store {
                 display_name: r.get(1)?,
                 active_until: r.get(2)?,
                 source: r.get(3)?,
+                username: r.get(4)?,
             })
         })?;
         rows.collect()
@@ -1104,7 +1237,7 @@ impl Store {
     pub fn get_member(&self, member_key: &str) -> rusqlite::Result<Option<MemberInfo>> {
         self.conn
             .query_row(
-                "SELECT member_key, display_name, active_until, source
+                "SELECT member_key, display_name, active_until, source, username
                  FROM members WHERE member_key = ?1",
                 params![member_key],
                 |r| {
@@ -1113,6 +1246,7 @@ impl Store {
                         display_name: r.get(1)?,
                         active_until: r.get(2)?,
                         source: r.get(3)?,
+                        username: r.get(4)?,
                     })
                 },
             )
@@ -1902,10 +2036,51 @@ pub struct TagInfo {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MemberInfo {
+    /// Authentik `pk` (decimal string) — the stable identity every
+    /// `member_key` column references.
     pub member_key: String,
+    /// Authentik username (mutable; display only, never a key).
+    pub username: Option<String>,
     pub display_name: Option<String>,
     pub active_until: String,
     pub source: String,
+}
+
+/// Human-facing roster contact for a `member_key`.
+#[derive(Debug, Clone)]
+pub struct MemberContact {
+    pub display_name: Option<String>,
+    pub username: Option<String>,
+    pub phone: Option<String>,
+}
+
+impl MemberContact {
+    /// Best available label for a person: display name, else username, else
+    /// `fallback` (the caller's opaque key).
+    pub fn label<'a>(&'a self, fallback: &'a str) -> &'a str {
+        self.display_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.username.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or(fallback)
+    }
+}
+
+/// `config.member_key_scheme` values (see `Store::member_key_scheme`).
+pub const MEMBER_KEY_SCHEME_PK: &str = "pk";
+pub const MEMBER_KEY_SCHEME_USERNAME: &str = "username";
+
+/// Row counts from `Store::remap_member_keys_to_pk`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemberKeyMigration {
+    pub mapped_users: usize,
+    pub members: usize,
+    pub tags: usize,
+    pub jobs: usize,
+    pub overrides: usize,
+    pub audit_log: usize,
+    /// Roster rows whose Authentik user no longer exists (left as-is).
+    pub unmapped_members: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

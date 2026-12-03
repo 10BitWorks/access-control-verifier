@@ -31,10 +31,13 @@ struct TestFixture {
 /// See `TestFixture::env_guard`.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn create_session_cookie(username: &str, roles: Vec<String>) -> String {
+/// Session cookie as the callback issues it: `member_key` is the Authentik
+/// pk, `username` the display login name.
+fn create_session_cookie(member_key: &str, username: &str, roles: Vec<String>) -> String {
     let now = chrono::Utc::now().timestamp() as usize;
     let claims = SessionClaims {
-        sub: username.to_string(),
+        sub: member_key.to_string(),
+        member_key: member_key.to_string(),
         username: username.to_string(),
         roles,
         exp: now + 3600,
@@ -47,6 +50,29 @@ fn create_session_cookie(username: &str, roles: Vec<String>) -> String {
     )
     .unwrap();
     format!("{SESSION_COOKIE_NAME}={token}")
+}
+
+fn alice_cookie() -> String {
+    create_session_cookie("1", "alice", vec!["Regular".to_string()])
+}
+
+/// Seed a roster row the way the sync writes it since 0.6.0 (pk key,
+/// username alongside).
+fn seed_member(
+    store: &mut access_control_verifier::store::Store,
+    pk: &str,
+    username: &str,
+    name: &str,
+    active_until: &str,
+) {
+    store
+        .conn_mut()
+        .execute(
+            "INSERT INTO members (member_key, username, display_name, active_until, source)
+             VALUES (?1, ?2, ?3, ?4, 'authentik')",
+            rusqlite::params![pk, username, name, active_until],
+        )
+        .unwrap();
 }
 
 fn setup_test_app() -> TestFixture {
@@ -133,18 +159,19 @@ async fn post_request(
 #[test]
 fn test_jwt_session_roundtrip_and_admin_role() {
     let principal = verify_session_token(
-        &create_session_cookie("alice", vec!["Onboarders".to_string()])
+        &create_session_cookie("1", "alice", vec!["Onboarders".to_string()])
             [SESSION_COOKIE_NAME.len() + 1..],
         TEST_SECRET,
         "Onboarders",
     )
     .expect("session verifies");
 
+    assert_eq!(principal.member_key, "1", "member identity is the pk");
     assert_eq!(principal.username, "alice");
     assert!(principal.is_admin());
 
     let non_admin = verify_session_token(
-        &create_session_cookie("bob", vec!["RegularMember".to_string()])
+        &create_session_cookie("2", "bob", vec!["RegularMember".to_string()])
             [SESSION_COOKIE_NAME.len() + 1..],
         TEST_SECRET,
         "Onboarders",
@@ -157,6 +184,19 @@ fn test_jwt_session_roundtrip_and_admin_role() {
     // Bad signature
     let bad = verify_session_token("invalid.jwt.token", TEST_SECRET, "Onboarders");
     assert!(bad.is_none());
+
+    // Pre-0.6.0 cookies (keyed by username, no member_key claim) must not
+    // authenticate: they would look up the wrong roster row.
+    let legacy = jsonwebtoken::encode(
+        &Header::default(),
+        &serde_json::json!({
+            "sub": "alice", "username": "alice", "roles": ["Onboarders"],
+            "exp": chrono::Utc::now().timestamp() + 3600, "iat": chrono::Utc::now().timestamp()
+        }),
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+    )
+    .unwrap();
+    assert!(verify_session_token(&legacy, TEST_SECRET, "Onboarders").is_none());
 }
 
 #[tokio::test]
@@ -168,12 +208,48 @@ async fn test_root_redirects_to_me() {
 }
 
 #[tokio::test]
-async fn test_me_html_renders() {
+async fn test_me_anonymous_starts_oidc_flow_without_a_button() {
+    // Issue: a signed-out visit to /me showed a "Sign in for Key Card
+    // Access" card even though Authentik still had a session. /me now goes
+    // straight into the flow.
     let f = setup_test_app();
-    let (status, body, _) = get_request(&f.app, "/me", None).await;
+    let (status, _, headers) = get_request(&f.app, "/me", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/auth/login");
+}
+
+#[tokio::test]
+async fn test_me_rejects_legacy_username_session() {
+    let f = setup_test_app();
+    let legacy = jsonwebtoken::encode(
+        &Header::default(),
+        &serde_json::json!({
+            "sub": "alice", "username": "alice", "roles": [],
+            "exp": chrono::Utc::now().timestamp() + 3600, "iat": chrono::Utc::now().timestamp()
+        }),
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+    )
+    .unwrap();
+    let (status, _, headers) = get_request(
+        &f.app,
+        "/me",
+        Some(&format!("{SESSION_COOKIE_NAME}={legacy}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/auth/login");
+}
+
+#[tokio::test]
+async fn test_me_html_renders_for_session() {
+    let f = setup_test_app();
+    let (status, body, headers) = get_request(&f.app, "/me", Some(&alice_cookie())).await;
     assert_eq!(status, StatusCode::OK);
     let html = body["raw"].as_str().unwrap();
     assert!(html.contains("10BitWorks Key Portal"));
+    // The sign-in card is gone: /me is never rendered anonymously.
+    assert!(!html.contains("Sign in for Key Card Access"));
+    assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
 }
 
 #[tokio::test]
@@ -182,22 +258,26 @@ async fn test_me_status_unauthorized_without_session() {
     let (status, body, _) = get_request(&f.app, "/me/api/status", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["error"], "unauthorized");
+    assert_eq!(body["login_url"], "/auth/login");
 }
 
 #[tokio::test]
 async fn test_me_status_authorized() {
     let f = setup_test_app();
-    let cookie = create_session_cookie("alice", vec!["Regular".to_string()]);
+    let cookie = alice_cookie();
 
-    // Seed member
+    // Seed member (pk 1 ↔ username alice) + her tag
     {
         let mut store = f.store.lock().unwrap();
+        seed_member(
+            &mut store,
+            "1",
+            "alice",
+            "Alice Liddell",
+            "2099-01-01T00:00:00Z",
+        );
         store.conn_mut().execute(
-            "INSERT INTO members (member_key, display_name, active_until) VALUES ('alice', 'Alice Liddell', datetime('now', '+10 days'))",
-            [],
-        ).unwrap();
-        store.conn_mut().execute(
-            "INSERT INTO tags (uid, member_key, key_version, last_counter, status, enrolled_at) VALUES ('04010203040506', 'alice', 1, 0, 'active', datetime('now'))",
+            "INSERT INTO tags (uid, member_key, key_version, last_counter, status, enrolled_at) VALUES ('04010203040506', '1', 1, 0, 'active', datetime('now'))",
             [],
         ).unwrap();
     }
@@ -205,20 +285,128 @@ async fn test_me_status_authorized() {
     let (status, body, _) = get_request(&f.app, "/me/api/status", Some(&cookie)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["principal"]["username"], "alice");
+    assert_eq!(body["principal"]["member_key"], "1");
+    assert_eq!(body["membership"]["username"], "alice");
     assert_eq!(body["membership"]["display_name"], "Alice Liddell");
     assert_eq!(body["is_active"], true);
     assert_eq!(body["active_tag"]["uid"], "04010203040506");
 }
 
 #[tokio::test]
+async fn test_me_status_looks_member_up_by_pk_not_username() {
+    // A member renames their Authentik username. The tag stays linked
+    // because everything is keyed by pk.
+    let f = setup_test_app();
+    {
+        let mut store = f.store.lock().unwrap();
+        seed_member(
+            &mut store,
+            "7",
+            "alice.new",
+            "Alice Liddell",
+            "2099-01-01T00:00:00Z",
+        );
+        store.conn_mut().execute(
+            "INSERT INTO tags (uid, member_key, status, enrolled_at) VALUES ('04010203040506', '7', 'active', datetime('now'))",
+            [],
+        ).unwrap();
+    }
+    // Session carries the NEW username but the same pk.
+    let cookie = create_session_cookie("7", "alice.new", vec![]);
+    let (status, body, _) = get_request(&f.app, "/me/api/status", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active_tag"]["uid"], "04010203040506");
+
+    // Someone else whose username merely equals alice's old one gets nothing.
+    let impostor = create_session_cookie("8", "alice", vec![]);
+    let (status, body, _) = get_request(&f.app, "/me/api/status", Some(&impostor)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["active_tag"].is_null());
+    assert!(body["membership"].is_null());
+}
+
+#[tokio::test]
+async fn test_session_sliding_renewal() {
+    // Issue: sessions died after 12h although Authentik was still signed
+    // in. Past half-life, an authenticated request re-issues the cookie.
+    let f = setup_test_app();
+    let now = chrono::Utc::now().timestamp() as usize;
+    let stale = SessionClaims {
+        sub: "1".into(),
+        member_key: "1".into(),
+        username: "alice".into(),
+        roles: vec![],
+        // Fixture window is 12h (SESSION_LIFETIME_HOURS=12): issued 10h
+        // ago, so still valid and past its 6h half-life.
+        exp: now + 2 * 3600,
+        iat: now - 10 * 3600,
+    };
+    let stale_token = jsonwebtoken::encode(
+        &Header::default(),
+        &stale,
+        &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+    )
+    .unwrap();
+
+    let (status, _, headers) = get_request(
+        &f.app,
+        "/me/api/status",
+        Some(&format!("{SESSION_COOKIE_NAME}={stale_token}")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set_cookies: Vec<String> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|c| c.to_str().unwrap().to_string())
+        .collect();
+    let renewed = set_cookies
+        .iter()
+        .find(|c| c.starts_with(&format!("{SESSION_COOKIE_NAME}=")))
+        .expect("a session past half-life gets a fresh cookie");
+    let renewed_token = renewed
+        .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let claims = access_control_verifier::portal::decode_session_token(renewed_token, TEST_SECRET)
+        .expect("renewed cookie verifies");
+    assert_eq!(claims.member_key, "1", "renewal keeps the identity");
+    assert!(claims.iat > stale.iat, "renewal re-stamps iat");
+    assert!(claims.exp > stale.exp, "renewal extends exp");
+    assert!(
+        renewed.contains("Max-Age="),
+        "cookie max-age follows the window"
+    );
+
+    // A fresh session (issued now) is not re-issued on every request.
+    let (status, _, headers) = get_request(&f.app, "/me/api/status", Some(&alice_cookie())).await;
+    assert_eq!(status, StatusCode::OK);
+    let fresh_set: Vec<_> = headers.get_all(header::SET_COOKIE).iter().collect();
+    assert!(fresh_set.is_empty(), "fresh sessions are left alone");
+}
+
+#[tokio::test]
+async fn test_admin_page_anonymous_redirects_into_login_flow() {
+    let f = setup_test_app();
+    let (status, _, headers) = get_request(&f.app, "/admin", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        headers.get(header::LOCATION).unwrap(),
+        "/auth/login?next=/admin"
+    );
+    // The JSON API keeps its machine-readable 401.
+    let (status, body, _) = get_request(&f.app, "/admin/api/tags", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"], "unauthorized");
+}
+
+#[tokio::test]
 async fn test_admin_gating_bearer_and_session() {
     let f = setup_test_app();
 
-    // 1. Anon -> 401
-    let (status, _, _) = get_request(&f.app, "/admin/api/tags", None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-
-    // 2. Bearer token -> 200
+    // 1. Bearer token -> 200
     let builder = Request::builder()
         .uri("/admin/api/tags")
         .header(header::AUTHORIZATION, "Bearer test-admin-token");
@@ -226,8 +414,8 @@ async fn test_admin_gating_bearer_and_session() {
     let res = f.app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
 
-    // 3. Non-admin session -> 403 on API and HTML
-    let non_admin_cookie = create_session_cookie("charlie", vec!["Member".to_string()]);
+    // 2. Non-admin session -> 403 on API and HTML
+    let non_admin_cookie = create_session_cookie("3", "charlie", vec!["Member".to_string()]);
     let (status, body, _) = get_request(&f.app, "/admin/api/tags", Some(&non_admin_cookie)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"], "forbidden: admin role required");
@@ -239,8 +427,8 @@ async fn test_admin_gating_bearer_and_session() {
         .unwrap()
         .contains("Admin Access Required"));
 
-    // 4. Admin session -> 200
-    let admin_cookie = create_session_cookie("alice_admin", vec!["Onboarders".to_string()]);
+    // 3. Admin session -> 200
+    let admin_cookie = create_session_cookie("9", "alice_admin", vec!["Onboarders".to_string()]);
     let (status, _, _) = get_request(&f.app, "/admin/api/tags", Some(&admin_cookie)).await;
     assert_eq!(status, StatusCode::OK);
 
@@ -249,9 +437,91 @@ async fn test_admin_gating_bearer_and_session() {
 }
 
 #[tokio::test]
+async fn test_logout_shows_signed_out_page_instead_of_bouncing_back_in() {
+    // Logout must not land on /me: /me would start the Authentik flow and
+    // sign the user straight back in.
+    let f = setup_test_app();
+    let (status, _, headers) =
+        post_request(&f.app, "/auth/logout", Some(&alice_cookie()), json!({})).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/auth/signed-out");
+    let cleared = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .any(|c| c.to_str().unwrap_or("").contains("Max-Age=0"));
+    assert!(cleared, "session cookie is cleared");
+
+    let (status, body, _) = get_request(&f.app, "/auth/signed-out", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = body["raw"].as_str().unwrap();
+    assert!(html.contains("Sign in"));
+    assert!(html.contains("/auth/login"));
+    assert!(
+        !html.contains("Sign In with Authentik"),
+        "button reads 'Sign in'"
+    );
+}
+
+// The std MutexGuard is deliberately held across the awaited mock setups —
+// it serializes env-sensitive fixtures (see ENV_LOCK); the only contention
+// is other tests' fast local-HTTP setups.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn test_login_loop_guard() {
+    // A browser that drops the flow cookie would loop
+    // /me → /auth/login → Authentik → /auth/callback → /auth/login …
+    // The attempts cookie stops it after MAX_LOGIN_ATTEMPTS bounces.
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "test-key-1", "42", &_env).await;
+
+    // 1. First attempt: redirect to the (mock) issuer, counter set to 1.
+    let (status, _, headers) = get_request(&mock.app, "/auth/login", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers.get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(location.starts_with(&format!("{}/authorize", mock._server.uri())));
+    let cookies: Vec<String> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|c| c.to_str().unwrap().to_string())
+        .collect();
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.contains("keygate_oidc_attempts=1")),
+        "first attempt counted: {cookies:?}"
+    );
+    assert!(
+        cookies.iter().any(|c| c.contains(OIDC_COOKIE_NAME)),
+        "flow cookie set"
+    );
+
+    // 2. Attempts exhausted: an explanatory page with a Sign in button, no redirect.
+    let (status, body, headers) =
+        get_request(&mock.app, "/auth/login", Some("keygate_oidc_attempts=3")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get(header::LOCATION).is_none(), "no redirect loop");
+    let html = body["raw"].as_str().unwrap();
+    assert!(html.contains("Sign-in is not completing"));
+    assert!(html.contains(">Sign in<"));
+}
+
+#[tokio::test]
+async fn test_safe_next_path() {
+    use access_control_verifier::portal::safe_next_path;
+    assert_eq!(safe_next_path(Some("/admin")), "/admin");
+    assert_eq!(safe_next_path(Some("/me?x=1")), "/me?x=1");
+    assert_eq!(safe_next_path(None), "/me");
+    // Open-redirect shapes all fall back to /me.
+    assert_eq!(safe_next_path(Some("//evil.example/x")), "/me");
+    assert_eq!(safe_next_path(Some("/\\evil.example")), "/me");
+    assert_eq!(safe_next_path(Some("https://evil.example")), "/me");
+    assert_eq!(safe_next_path(Some("/auth/login")), "/me");
+}
+
+#[tokio::test]
 async fn test_me_provision_guards_and_wildcard_device() {
     let f = setup_test_app();
-    let cookie = create_session_cookie("alice", vec!["Member".to_string()]);
+    let cookie = alice_cookie();
 
     // 1. No session -> 401
     let (status, _, _) = post_request(&f.app, "/me/provision", None, json!({})).await;
@@ -268,10 +538,7 @@ async fn test_me_provision_guards_and_wildcard_device() {
     // Seed expired member
     {
         let mut store = f.store.lock().unwrap();
-        store.conn_mut().execute(
-            "INSERT INTO members (member_key, display_name, active_until) VALUES ('alice', 'Alice', datetime('now', '-20 days'))",
-            [],
-        ).unwrap();
+        seed_member(&mut store, "1", "alice", "Alice", "2020-01-01T00:00:00Z");
         store.conn_mut().execute(
             "INSERT INTO devices (device_id, role, presence) VALUES ('writer-01', 'writer', 'online')",
             [],
@@ -290,7 +557,7 @@ async fn test_me_provision_guards_and_wildcard_device() {
     {
         let mut store = f.store.lock().unwrap();
         store.conn_mut().execute(
-            "UPDATE members SET active_until = datetime('now', '+30 days') WHERE member_key = 'alice'",
+            "UPDATE members SET active_until = datetime('now', '+30 days') WHERE member_key = '1'",
             [],
         ).unwrap();
     }
@@ -302,18 +569,19 @@ async fn test_me_provision_guards_and_wildcard_device() {
     assert_eq!(body["ttl_secs"], 60);
     let job_id = body["job_id"].as_str().unwrap();
 
-    // Check store job record: device_id should be "*"
+    // Check store job record: device_id should be "*" and member the pk
     {
         let mut store = f.store.lock().unwrap();
-        let job_device: String = store
+        let (job_device, job_member): (String, String) = store
             .conn_mut()
             .query_row(
-                "SELECT device_id FROM jobs WHERE job_id = ?1",
+                "SELECT device_id, member_key FROM jobs WHERE job_id = ?1",
                 rusqlite::params![job_id],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .unwrap();
         assert_eq!(job_device, "*");
+        assert_eq!(job_member, "1", "job is keyed by pk");
     }
 
     // 5. Duplicate pending job -> 409 Conflict
@@ -341,24 +609,21 @@ async fn test_me_provision_guards_and_wildcard_device() {
 #[tokio::test]
 async fn test_me_revoke_only_own_tags() {
     let f = setup_test_app();
-    let alice_cookie = create_session_cookie("alice", vec!["Member".to_string()]);
-    let _bob_cookie = create_session_cookie("bob", vec!["Member".to_string()]);
+    let alice = create_session_cookie("1", "alice", vec!["Member".to_string()]);
+    let _bob = create_session_cookie("2", "bob", vec!["Member".to_string()]);
 
     {
         let mut store = f.store.lock().unwrap();
+        seed_member(&mut store, "1", "alice", "Alice", "2099-01-01T00:00:00Z");
+        seed_member(&mut store, "2", "bob", "Bob", "2099-01-01T00:00:00Z");
         store.conn_mut().execute(
-            "INSERT INTO members (member_key, display_name, active_until) VALUES ('alice', 'Alice', datetime('now', '+30 days')), ('bob', 'Bob', datetime('now', '+30 days'))",
-            [],
-        ).unwrap();
-        store.conn_mut().execute(
-            "INSERT INTO tags (uid, member_key, status, enrolled_at) VALUES ('alice_tag', 'alice', 'active', datetime('now')), ('bob_tag', 'bob', 'active', datetime('now'))",
+            "INSERT INTO tags (uid, member_key, status, enrolled_at) VALUES ('alice_tag', '1', 'active', datetime('now')), ('bob_tag', '2', 'active', datetime('now'))",
             [],
         ).unwrap();
     }
 
     // Alice revokes own tag
-    let (status, body, _) =
-        post_request(&f.app, "/me/revoke", Some(&alice_cookie), json!({})).await;
+    let (status, body, _) = post_request(&f.app, "/me/revoke", Some(&alice), json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["revoked_uids"], json!(["alice_tag"]));
 
@@ -386,16 +651,14 @@ async fn test_me_revoke_only_own_tags() {
 #[tokio::test]
 async fn test_me_taps_filters_to_own_uids() {
     let f = setup_test_app();
-    let alice_cookie = create_session_cookie("alice", vec!["Member".to_string()]);
+    let alice = create_session_cookie("1", "alice", vec!["Member".to_string()]);
 
     {
         let mut store = f.store.lock().unwrap();
+        seed_member(&mut store, "1", "alice", "Alice", "2099-01-01T00:00:00Z");
+        seed_member(&mut store, "2", "bob", "Bob", "2099-01-01T00:00:00Z");
         store.conn_mut().execute(
-            "INSERT INTO members (member_key, display_name, active_until) VALUES ('alice', 'Alice', datetime('now', '+30 days')), ('bob', 'Bob', datetime('now', '+30 days'))",
-            [],
-        ).unwrap();
-        store.conn_mut().execute(
-            "INSERT INTO tags (uid, member_key, status, enrolled_at) VALUES ('alice_tag', 'alice', 'active', datetime('now')), ('bob_tag', 'bob', 'active', datetime('now'))",
+            "INSERT INTO tags (uid, member_key, status, enrolled_at) VALUES ('alice_tag', '1', 'active', datetime('now')), ('bob_tag', '2', 'active', datetime('now'))",
             [],
         ).unwrap();
         // Record taps
@@ -411,7 +674,7 @@ async fn test_me_taps_filters_to_own_uids() {
             .unwrap();
     }
 
-    let (status, body, _) = get_request(&f.app, "/me/api/taps", Some(&alice_cookie)).await;
+    let (status, body, _) = get_request(&f.app, "/me/api/taps", Some(&alice)).await;
     assert_eq!(status, StatusCode::OK);
     let taps = body.as_array().unwrap();
     assert_eq!(taps.len(), 2);
@@ -480,11 +743,13 @@ struct OidcCallbackMock {
 
 /// Mock OIDC issuer whose token endpoint returns an RS256 ID token signed by
 /// key A (with `token_kid`), and whose JWKS endpoint serves a single key with
-/// kid `jwks_kid` and modulus `jwks_n`.
+/// kid `jwks_kid` and modulus `jwks_n`. `sub` is the ID-token subject
+/// (Authentik's *Sub mode*: "Based on user ID" yields the decimal pk).
 async fn setup_oidc_callback_mock(
     jwks_n: &str,
     jwks_kid: &str,
     token_kid: &str,
+    sub: &str,
     _env: &std::sync::MutexGuard<'static, ()>,
 ) -> OidcCallbackMock {
     let mock_server = MockServer::start().await;
@@ -497,6 +762,10 @@ async fn setup_oidc_callback_mock(
         std::env::set_var("PUBLIC_URL", "https://keys.example.com");
         std::env::set_var("SESSION_SECRET", TEST_SECRET);
         std::env::set_var("ADMIN_ROLE", "Onboarders");
+        // Keep the username → pk API fallback out of the picture unless a
+        // test opts in.
+        std::env::remove_var("AUTHENTIK_URL");
+        std::env::remove_var("AUTHENTIK_TOKEN");
     }
 
     // Discovery mock
@@ -516,6 +785,7 @@ async fn setup_oidc_callback_mock(
         "aud": "mock-client-id",
         "exp": (chrono::Utc::now().timestamp() + 3600),
         "nonce": "test-nonce-123",
+        "sub": sub,
         "preferred_username": "mock_alice",
         "roles": ["Onboarders"]
     });
@@ -586,7 +856,8 @@ async fn test_oidc_callback_verifies_id_token_signature_via_jwks() {
     //
     // Happy path: JWKS serves the RSA key matching the token's kid.
     let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mock_ok = setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "test-key-1", &_env).await;
+    let mock_ok =
+        setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "test-key-1", "42", &_env).await;
 
     // CSRF state mismatch -> 400 before token exchange / verification
     let (status, _, _) = get_request(
@@ -607,18 +878,41 @@ async fn test_oidc_callback_verifies_id_token_signature_via_jwks() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     assert_eq!(headers.get(header::LOCATION).unwrap(), "/me");
 
-    let set_cookies = headers.get_all(header::SET_COOKIE);
-    let has_session_cookie = set_cookies
+    let set_cookies: Vec<String> = headers
+        .get_all(header::SET_COOKIE)
         .iter()
-        .any(|c| c.to_str().unwrap_or("").contains(SESSION_COOKIE_NAME));
+        .map(|c| c.to_str().unwrap().to_string())
+        .collect();
+    let session_cookie = set_cookies
+        .iter()
+        .find(|c| c.starts_with(&format!("{SESSION_COOKIE_NAME}=")))
+        .expect("session cookie should be set in headers");
+    let session_jwt = session_cookie
+        .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let claims = access_control_verifier::portal::decode_session_token(session_jwt, TEST_SECRET)
+        .expect("issued session verifies");
+    assert_eq!(
+        claims.member_key, "42",
+        "session is keyed by the Authentik pk"
+    );
+    assert_eq!(claims.sub, "42");
+    assert_eq!(claims.username, "mock_alice", "username is display-only");
+    assert!(session_cookie.contains("HttpOnly"), "{session_cookie}");
+    assert!(session_cookie.contains("Secure"), "{session_cookie}");
     assert!(
-        has_session_cookie,
-        "session cookie should be set in headers"
+        set_cookies
+            .iter()
+            .any(|c| c.contains("keygate_oidc_attempts=") && c.contains("Max-Age=0")),
+        "successful sign-in clears the loop-guard counter: {set_cookies:?}"
     );
 
     // Unknown kid: no JWKS key matches even after the forced refresh -> 401
     let mock_kid_miss =
-        setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "unknown-kid", &_env).await;
+        setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "unknown-kid", "42", &_env).await;
     let (status, body, _) = get_request(
         &mock_kid_miss.app,
         "/auth/callback?code=mock_code&state=test-csrf-state",
@@ -633,7 +927,7 @@ async fn test_oidc_callback_verifies_id_token_signature_via_jwks() {
 
     // Wrong key: kid matches but the JWKS key did not sign the token -> 401
     let mock_wrong_key =
-        setup_oidc_callback_mock(RSA_KEY_B_N, "test-key-1", "test-key-1", &_env).await;
+        setup_oidc_callback_mock(RSA_KEY_B_N, "test-key-1", "test-key-1", "42", &_env).await;
     let (status, _, _) = get_request(
         &mock_wrong_key.app,
         "/auth/callback?code=mock_code&state=test-csrf-state",
@@ -641,6 +935,190 @@ async fn test_oidc_callback_verifies_id_token_signature_via_jwks() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// Flow cookie (as `/auth/login` writes it) with an optional post-login
+/// destination.
+fn flow_cookie_for(next: Option<&str>) -> String {
+    let flow = json!({
+        "pkce_verifier": "test_pkce_verifier_string_12345678901234567890",
+        "csrf_token": "test-csrf-state",
+        "nonce": "test-nonce-123",
+        "next": next,
+    });
+    format!(
+        "{OIDC_COOKIE_NAME}={}",
+        base64_encode(flow.to_string().as_bytes())
+    )
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn test_login_redirect_honours_safe_next() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mock = setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "test-key-1", "42", &_env).await;
+
+    // /admin (unauthenticated) bounces through /auth/login?next=/admin; the
+    // flow cookie must carry that so the callback lands back on /admin.
+    let (status, _, headers) = get_request(&mock.app, "/auth/login?next=%2Fadmin", None).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let location = headers.get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(
+        location.starts_with(&format!("{}/authorize?", mock._server.uri())),
+        "redirects to the issuer: {location}"
+    );
+    let flow_cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|c| c.to_str().unwrap().to_string())
+        .find(|c| c.starts_with(OIDC_COOKIE_NAME))
+        .expect("flow cookie");
+    assert!(flow_cookie.contains("Path=/auth/callback"), "{flow_cookie}");
+
+    let raw = flow_cookie
+        .strip_prefix(&format!("{OIDC_COOKIE_NAME}="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    use base64::Engine;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .expect("flow cookie is url-safe base64");
+    let flow: Value = serde_json::from_slice(&decoded).unwrap();
+    assert_eq!(flow["next"], "/admin", "next is carried in the flow cookie");
+
+    // Callback lands on /admin.
+    let (status, _, headers) = get_request(
+        &mock.app,
+        "/auth/callback?code=mock_code&state=test-csrf-state",
+        Some(&flow_cookie_for(Some("/admin"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/admin");
+
+    // Unsafe next → /me.
+    let (status, _, headers) = get_request(
+        &mock.app,
+        "/auth/callback?code=mock_code&state=test-csrf-state",
+        Some(&flow_cookie_for(Some("//evil.example/"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/me");
+
+    // Pre-0.6.0 flow cookie (no next field) still works → /me.
+    let legacy_flow = format!(
+        "{OIDC_COOKIE_NAME}={}",
+        base64_encode(
+            json!({
+                "pkce_verifier": "test_pkce_verifier_string_12345678901234567890",
+                "csrf_token": "test-csrf-state",
+                "nonce": "test-nonce-123"
+            })
+            .to_string()
+            .as_bytes()
+        )
+    );
+    let (status, _, headers) = get_request(
+        &mock.app,
+        "/auth/callback?code=mock_code&state=test-csrf-state",
+        Some(&legacy_flow),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(headers.get(header::LOCATION).unwrap(), "/me");
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn test_callback_rejects_non_pk_sub_without_api_fallback() {
+    // Provider Sub mode still "Based on the username" and no Authentik API
+    // credentials: refuse with the operator-facing fix rather than keying
+    // the session by a mutable username.
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mock =
+        setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "test-key-1", "mock_alice", &_env)
+            .await;
+    let (status, body, headers) = get_request(
+        &mock.app,
+        "/auth/callback?code=mock_code&state=test-csrf-state",
+        Some(&mock.flow_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let raw = body["raw"].as_str().unwrap();
+    assert!(raw.contains("Sub mode"), "{raw}");
+    assert!(
+        !headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|c| c.to_str().unwrap_or("").starts_with(SESSION_COOKIE_NAME)),
+        "no session issued"
+    );
+}
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn test_callback_resolves_pk_via_authentik_api_when_sub_is_username() {
+    // Provider Sub mode still "Based on the username", but the sync token
+    // is configured: the IdP is asked who the username is, so login works
+    // (and keeps working for renamed users) while the operator switches
+    // Sub mode.
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mock =
+        setup_oidc_callback_mock(RSA_KEY_A_N, "test-key-1", "test-key-1", "mock_alice", &_env)
+            .await;
+    unsafe {
+        std::env::set_var("AUTHENTIK_URL", mock._server.uri());
+        std::env::set_var("AUTHENTIK_TOKEN", "api-token");
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/api/v3/core/users/"))
+        .and(wiremock::matchers::query_param("username", "mock_alice"))
+        .and(wiremock::matchers::query_param("page", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "pagination": { "next": null, "total_pages": 1, "current": 1 },
+            "results": [ { "pk": 77, "username": "mock_alice", "name": "Mock Alice" } ]
+        })))
+        .expect(1)
+        .mount(&mock._server)
+        .await;
+
+    let (status, _, headers) = get_request(
+        &mock.app,
+        "/auth/callback?code=mock_code&state=test-csrf-state",
+        Some(&mock.flow_cookie),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    let session_cookie = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|c| c.to_str().unwrap().to_string())
+        .find(|c| c.starts_with(&format!("{SESSION_COOKIE_NAME}=")))
+        .expect("session issued");
+    let jwt = session_cookie
+        .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let claims = access_control_verifier::portal::decode_session_token(jwt, TEST_SECRET).unwrap();
+    assert_eq!(claims.member_key, "77", "pk resolved through the IdP");
+    assert_eq!(claims.username, "mock_alice");
+
+    unsafe {
+        std::env::remove_var("AUTHENTIK_URL");
+        std::env::remove_var("AUTHENTIK_TOKEN");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -655,13 +1133,13 @@ fn seed_member_with_tag(f: &TestFixture) {
     store
         .conn_mut()
         .execute(
-            "INSERT INTO members (member_key, display_name, active_until, phone)
-             VALUES ('alice', 'Alice Example', datetime('now', '+30 days'), '555-0100')",
+            "INSERT INTO members (member_key, username, display_name, active_until, phone)
+             VALUES ('5', 'alice', 'Alice Example', datetime('now', '+30 days'), '555-0100')",
             [],
         )
         .unwrap();
     store
-        .enroll_tag(TAP_UID, "alice", 1, "2026-10-27T00:00:00Z")
+        .enroll_tag(TAP_UID, "5", 1, "2026-10-27T00:00:00Z")
         .unwrap();
 }
 

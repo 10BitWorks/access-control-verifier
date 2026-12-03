@@ -443,10 +443,11 @@ async fn test_admin_page_renders_v2_surfaces() {
         .unwrap();
     let html = String::from_utf8_lossy(&bytes);
 
-    // Audit table has member key column
+    // Audit table has member column (labelled "Member" since 0.6.0: the
+    // table resolves the pk member_key to "Display Name (username)")
     assert!(
-        html.contains("<th>Member Key</th>"),
-        "audit log table missing Member Key header"
+        html.contains("<th>Member</th>"),
+        "audit log table missing Member header"
     );
 
     // Anomaly Feed section and table

@@ -613,14 +613,14 @@
             </div>
             <div class="table-wrap">
                 <table id="tags-table">
-                    <tr><th>UID</th><th>Member Key</th><th>Status</th><th>Version</th><th>Counter</th><th>Enrolled</th><th>Action</th></tr>
+                    <tr><th>UID</th><th>Member</th><th>Status</th><th>Version</th><th>Counter</th><th>Enrolled</th><th>Action</th></tr>
                 </table>
             </div>
 
             <h3>Enroll Tag</h3>
             <form id="enroll-form">
                 <input type="text" id="enroll-uid" placeholder="UID (hex)" required>
-                <input type="text" id="enroll-member" placeholder="Member Key" required>
+                <select id="enroll-member" required></select>
                 <input type="number" id="enroll-version" placeholder="Key Version" value="1" required>
                 <button type="submit">Enroll</button>
             </form>
@@ -634,7 +634,7 @@
             </div>
             <div class="table-wrap">
                 <table id="members-table">
-                    <tr><th>Member Key</th><th>Display Name</th><th>Active Until</th><th>Source</th></tr>
+                    <tr><th>Username</th><th>Display Name</th><th>Authentik ID</th><th>Active Until</th><th>Source</th></tr>
                 </table>
             </div>
         </section>
@@ -677,7 +677,7 @@
 
             <h3>Create Override</h3>
             <form id="override-form">
-                <input type="text" id="ov-member" placeholder="Member Key (optional)">
+                <select id="ov-member"></select>
                 <input type="text" id="ov-uid" placeholder="UID (optional)">
                 <select id="ov-kind"><option value="ban">Ban</option><option value="allow">Allow</option></select>
                 <input type="text" id="ov-expires" placeholder="Expires At (ISO8601, optional)">
@@ -694,7 +694,7 @@
             </div>
             <div class="table-wrap">
                 <table id="audit-table">
-                    <tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Member Key</th><th>Counter</th><th>Decision</th><th>Reason</th></tr>
+                    <tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Member</th><th>Counter</th><th>Decision</th><th>Reason</th></tr>
                 </table>
             </div>
         </section>
@@ -777,6 +777,43 @@
             try { await api('/sync', {method: 'POST'}); lastSyncAt = Date.now(); } catch (e) {}
         }
 
+        // Members are keyed by the Authentik pk (member_key), which means
+        // nothing to a person. Every table resolves it through this map to
+        // "Display Name (username)".
+        const membersByKey = new Map();
+        function memberLabel(key) {
+            const m = key && membersByKey.get(key);
+            if (!m) return key ? `<code>${key}</code>` : '';
+            return `${escapeHtml(m.display_name || m.username || key)} <code>${escapeHtml(m.username || key)}</code>`;
+        }
+        function escapeHtml(str) {
+            if (!str) return '';
+            return String(str)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#039;');
+        }
+        function fillMemberSelect(sel, withEmpty, emptyLabel) {
+            sel.innerHTML = '';
+            if (withEmpty) {
+                const none = document.createElement('option');
+                none.value = '';
+                none.textContent = emptyLabel;
+                sel.appendChild(none);
+            }
+            [...membersByKey.values()]
+                .filter(m => !(m.username || '').startsWith('deleted_'))
+                .sort((a, b) => (a.display_name || a.username || '').localeCompare(b.display_name || b.username || ''))
+                .forEach(m => {
+                    const opt = document.createElement('option');
+                    opt.value = m.member_key;
+                    opt.textContent = m.display_name ? `${m.display_name} (${m.username || m.member_key})` : (m.username || m.member_key);
+                    sel.appendChild(opt);
+                });
+        }
+
         async function load() {
             const token = getToken();
             const input = document.getElementById('admin-token-input');
@@ -788,23 +825,30 @@
 
             await syncNow();
 
-            api('/tags').then(tags => {
-                const tbody = document.getElementById('tags-table');
-                tbody.innerHTML = '<tr><th>UID</th><th>Member Key</th><th>Status</th><th>Version</th><th>Counter</th><th>Enrolled</th><th>Action</th></tr>';
-                tags.forEach(t => {
-                    const tr = document.createElement('tr');
-                    tr.innerHTML = `<td><code>${t.uid}</code></td><td><code>${t.member_key}</code></td><td>${t.status}</td><td>${t.key_version}</td><td>${t.last_counter}</td><td>${t.enrolled_at}</td>
-                    <td><button onclick="revoke('${t.uid}')">Revoke</button></td>`;
-                    tbody.appendChild(tr);
-                });
-            });
-
             api('/members').then(members => {
+                membersByKey.clear();
+                members.forEach(m => membersByKey.set(m.member_key, m));
+                fillMemberSelect(document.getElementById('enroll-member'), false);
+                fillMemberSelect(document.getElementById('ov-member'), true, '— no member (UID only) —');
+
                 const tbody = document.getElementById('members-table');
-                tbody.innerHTML = '<tr><th>Member Key</th><th>Display Name</th><th>Active Until</th><th>Source</th></tr>';
+                tbody.innerHTML = '<tr><th>Username</th><th>Display Name</th><th>Authentik ID</th><th>Active Until</th><th>Source</th></tr>';
                 members.forEach(m => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td><code>${m.member_key}</code></td><td>${m.display_name||''}</td><td>${m.active_until}</td><td>${m.source}</td>`;
+                    tr.innerHTML = `<td><code>${escapeHtml(m.username || '')}</code></td><td>${escapeHtml(m.display_name || '')}</td><td><code>${escapeHtml(m.member_key)}</code></td><td>${escapeHtml(m.active_until || '')}</td><td>${escapeHtml(m.source || '')}</td>`;
+                    tbody.appendChild(tr);
+                });
+            }).then(() => renderTables());
+        }
+
+        function renderTables() {
+            api('/tags').then(tags => {
+                const tbody = document.getElementById('tags-table');
+                tbody.innerHTML = '<tr><th>UID</th><th>Member</th><th>Status</th><th>Version</th><th>Counter</th><th>Enrolled</th><th>Action</th></tr>';
+                tags.forEach(t => {
+                    const tr = document.createElement('tr');
+                    tr.innerHTML = `<td><code>${escapeHtml(t.uid)}</code></td><td>${memberLabel(t.member_key)}</td><td>${escapeHtml(t.status)}</td><td>${escapeHtml(String(t.key_version))}</td><td>${escapeHtml(String(t.last_counter))}</td><td>${escapeHtml(t.enrolled_at)}</td>
+                    <td><button onclick="revoke('${escapeHtml(t.uid)}')">Revoke</button></td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -820,12 +864,12 @@
                         const safeId = d.device_id.replace(/'/g, "\\'");
                         actionHtml = `
                             <div style="display:inline-flex; align-items:center; gap:8px;">
-                                <button type="button" class="btn-warning-action" id="btn-override-${d.device_id}" onclick="startOverrideOpen('${safeId}')">OVERRIDE OPEN</button>
-                                <span id="status-override-${d.device_id}" style="font-family:var(--font-mono); font-size:12px;"></span>
+                                <button type="button" class="btn-warning-action" id="btn-override-${escapeHtml(d.device_id)}" onclick="startOverrideOpen('${safeId}')">OVERRIDE OPEN</button>
+                                <span id="status-override-${escapeHtml(d.device_id)}" style="font-family:var(--font-mono); font-size:12px;"></span>
                             </div>
                         `;
                     }
-                    tr.innerHTML = `<td><code>${d.device_id}</code></td><td>${d.role}</td><td>${d.offline_verify}</td><td>${d.presence}</td><td>${d.last_seen||''}</td><td>${actionHtml}</td>`;
+                    tr.innerHTML = `<td><code>${escapeHtml(d.device_id)}</code></td><td>${escapeHtml(d.role)}</td><td>${escapeHtml(String(d.offline_verify))}</td><td>${escapeHtml(d.presence)}</td><td>${escapeHtml(d.last_seen || '')}</td><td>${actionHtml}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -835,17 +879,17 @@
                 tbody.innerHTML = '<tr><th>ID</th><th>Member</th><th>UID</th><th>Kind</th><th>Expires</th><th>Note</th><th>Created</th></tr>';
                 ovs.forEach(o => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${o.id}</td><td>${o.member_key ? '<code>'+o.member_key+'</code>' : ''}</td><td>${o.uid ? '<code>'+o.uid+'</code>' : ''}</td><td>${o.kind}</td><td>${o.expires_at||''}</td><td>${o.note||''}</td><td>${o.created_at}</td>`;
+                    tr.innerHTML = `<td>${escapeHtml(String(o.id))}</td><td>${memberLabel(o.member_key)}</td><td>${o.uid ? '<code>'+escapeHtml(o.uid)+'</code>' : ''}</td><td>${escapeHtml(o.kind)}</td><td>${escapeHtml(o.expires_at || '')}</td><td>${escapeHtml(o.note || '')}</td><td>${escapeHtml(o.created_at)}</td>`;
                     tbody.appendChild(tr);
                 });
             });
 
             api('/audit').then(logs => {
                 const tbody = document.getElementById('audit-table');
-                tbody.innerHTML = '<tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Member Key</th><th>Counter</th><th>Decision</th><th>Reason</th></tr>';
+                tbody.innerHTML = '<tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Member</th><th>Counter</th><th>Decision</th><th>Reason</th></tr>';
                 logs.forEach(l => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${l.id}</td><td>${l.ts}</td><td>${l.device_id ? '<code>'+l.device_id+'</code>' : ''}</td><td>${l.uid ? '<code>'+l.uid+'</code>' : ''}</td><td>${l.member_key ? '<code>'+l.member_key+'</code>' : ''}</td><td>${l.counter||''}</td><td>${l.decision}</td><td>${l.reason}</td>`;
+                    tr.innerHTML = `<td>${escapeHtml(String(l.id))}</td><td>${escapeHtml(l.ts)}</td><td>${l.device_id ? '<code>'+escapeHtml(l.device_id)+'</code>' : ''}</td><td>${l.uid ? '<code>'+escapeHtml(l.uid)+'</code>' : ''}</td><td>${memberLabel(l.member_key)}</td><td>${escapeHtml(String(l.counter || ''))}</td><td>${escapeHtml(l.decision)}</td><td>${escapeHtml(l.reason)}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -855,7 +899,7 @@
                 tbody.innerHTML = '<tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Kind</th><th>Detail</th></tr>';
                 anomalies.forEach(a => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${a.id}</td><td>${a.ts}</td><td>${a.device_id ? '<code>'+a.device_id+'</code>' : ''}</td><td>${a.uid ? '<code>'+a.uid+'</code>' : ''}</td><td><span class="badge badge-warning">${a.kind}</span></td><td>${a.detail||''}</td>`;
+                    tr.innerHTML = `<td>${escapeHtml(String(a.id))}</td><td>${escapeHtml(a.ts)}</td><td>${a.device_id ? '<code>'+escapeHtml(a.device_id)+'</code>' : ''}</td><td>${a.uid ? '<code>'+escapeHtml(a.uid)+'</code>' : ''}</td><td><span class="badge badge-warning">${escapeHtml(a.kind)}</span></td><td>${escapeHtml(a.detail || '')}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -871,7 +915,7 @@
                     const tuBadge = r.time_uncertain
                         ? '<span class="badge badge-warning">UNCERTAIN</span>'
                         : '<span style="color:var(--on-surface-muted);">exact</span>';
-                    tr.innerHTML = `<td><code>${r.tap_id}</code></td><td>${r.recv_ts}</td><td><code>${r.device_id}</code></td><td><code>${r.uid}</code></td><td>${r.counter}</td><td>${r.decision||''}</td><td>${r.reason||''}</td><td>${tuBadge}</td><td>${r.kind}</td>`;
+                    tr.innerHTML = `<td><code>${escapeHtml(r.tap_id)}</code></td><td>${escapeHtml(r.recv_ts)}</td><td><code>${escapeHtml(r.device_id)}</code></td><td><code>${escapeHtml(r.uid)}</code></td><td>${escapeHtml(String(r.counter))}</td><td>${escapeHtml(r.decision || '')}</td><td>${escapeHtml(r.reason || '')}</td><td>${tuBadge}</td><td>${escapeHtml(r.kind)}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -983,6 +1027,16 @@
 
         async function loadProvSelects() {
             await syncNow();
+            // Members (and the shared selects) are populated by load(); make
+            // sure they are in hand before reading them here.
+            if (membersByKey.size === 0) {
+                const members = await api('/members');
+                membersByKey.clear();
+                members.forEach(m => membersByKey.set(m.member_key, m));
+            }
+            fillMemberSelect(document.getElementById('enroll-member'), false);
+            fillMemberSelect(document.getElementById('ov-member'), true, '— no member (UID only) —');
+
             const devices = await api('/devices');
             const devSel = document.getElementById('prov-device');
             devSel.innerHTML = '';
@@ -992,15 +1046,17 @@
                 opt.textContent = `${d.device_id} (${d.role})`;
                 devSel.appendChild(opt);
             });
-            const members = await api('/members');
             const memSel = document.getElementById('prov-member');
             memSel.innerHTML = '';
-            members.filter(m => !m.member_key.startsWith('deleted_')).forEach(m => {
-                const opt = document.createElement('option');
-                opt.value = m.member_key;
-                opt.textContent = m.display_name ? `${m.display_name} (${m.member_key})` : m.member_key;
-                memSel.appendChild(opt);
-            });
+            [...membersByKey.values()]
+                .filter(m => !(m.username || '').startsWith('deleted_'))
+                .sort((a, b) => (a.display_name || a.username || '').localeCompare(b.display_name || b.username || ''))
+                .forEach(m => {
+                    const opt = document.createElement('option');
+                    opt.value = m.member_key;
+                    opt.textContent = m.display_name ? `${m.display_name} (${m.username || m.member_key})` : (m.username || m.member_key);
+                    memSel.appendChild(opt);
+                });
         }
 
         async function provRefresh() {
@@ -1009,8 +1065,8 @@
             tbody.innerHTML = '<tr><th>Job</th><th>Device</th><th>Member</th><th>UID</th><th>Created</th><th>Expires</th><th>Action</th></tr>';
             jobs.forEach(j => {
                 const tr = document.createElement('tr');
-                tr.innerHTML = `<td>${j.job_id.slice(0, 8)}…</td><td><code>${j.device_id}</code></td><td><code>${j.member_key}</code></td><td>${j.uid === '' ? '(wildcard)' : '<code>'+j.uid+'</code>'}</td><td>${j.created_at}</td><td>${j.expires_at}</td>
-                <td><button onclick="provCancel('${j.job_id}')">Cancel</button></td>`;
+                tr.innerHTML = `<td>${escapeHtml(j.job_id.slice(0, 8))}…</td><td><code>${escapeHtml(j.device_id)}</code></td><td>${memberLabel(j.member_key)}</td><td>${j.uid === '' ? '(wildcard)' : '<code>'+escapeHtml(j.uid)+'</code>'}</td><td>${escapeHtml(j.created_at)}</td><td>${escapeHtml(j.expires_at)}</td>
+                <td><button onclick="provCancel('${escapeHtml(j.job_id)}')">Cancel</button></td>`;
                 tbody.appendChild(tr);
             });
             if (provJobId) {
@@ -1140,7 +1196,7 @@
                     const data = await res.json();
                     if (data && data.principal) {
                         const whoami = document.getElementById('whoami');
-                        whoami.innerHTML = `Signed in as <strong>${data.principal.username}</strong> <span style="background:var(--surface-dark); color:var(--primary); border:1px solid var(--primary); padding:2px 6px; border-radius:2px; font-size:0.8em; font-family:var(--font-display); text-transform:uppercase; letter-spacing:0.04em;">Admin Session</span>`;
+                        whoami.innerHTML = `Signed in as <strong>${escapeHtml(data.principal.username)}</strong> <span style="background:var(--surface-dark); color:var(--primary); border:1px solid var(--primary); padding:2px 6px; border-radius:2px; font-size:0.8em; font-family:var(--font-display); text-transform:uppercase; letter-spacing:0.04em;">Admin Session</span>`;
                     }
                 }
             } catch (e) {}

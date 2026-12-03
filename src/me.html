@@ -395,21 +395,9 @@
 
         <div id="alert-container"></div>
 
-        <!-- Anonymous / Login CTA -->
-        <div id="login-section" class="card" style="display:none; text-align: center; padding: 48px 24px;">
-            <span class="ref-kicker">AUTHENTICATION REQUIRED</span>
-            <h2 style="font-size: 1.75rem; margin: 8px 0 16px 0;">Sign in for Key Card Access</h2>
-            <p style="color: var(--on-surface-muted); max-width: 520px; margin: 0 auto 24px auto;">
-                Sign in with your 10BitWorks membership account to inspect active NFC key credentials, door access logs, or enroll a replacement tag.
-            </p>
-            <a href="/auth/login" class="btn btn-primary" style="padding: 12px 36px; font-size: 18px;">Sign In with Authentik</a>
-            <div style="margin-top: 16px;">
-                <a href="/admin" class="btn btn-outline" style="padding: 8px 20px; font-size: 13px;">Admin Panel</a>
-            </div>
-        </div>
-
-        <!-- Authenticated View -->
-        <div id="portal-content" style="display:none;">
+        <!-- Authenticated View. Anonymous visitors never see this page:
+             the server redirects /me straight into the Authentik flow. -->
+        <div id="portal-content">
             <!-- Membership Card -->
             <div class="card">
                 <div class="card-header">
@@ -489,12 +477,13 @@
 
         async function fetchStatus(isBackgroundPoll = false) {
             try {
-                const res = await fetch('/me/api/status');
+                const res = await fetch('/me/api/status', { credentials: 'same-origin', cache: 'no-store' });
                 if (res.status === 401) {
+                    // The session ended (or was never issued). /auth/login
+                    // starts the Authentik flow, which with a live Authentik
+                    // session bounces straight back here — no button needed.
                     stopRealtimePolling();
-                    document.getElementById('login-section').style.display = 'block';
-                    document.getElementById('portal-content').style.display = 'none';
-                    document.getElementById('nav-user').innerHTML = '<a href="/auth/login" class="btn btn-primary" style="padding:4px 14px; font-size:13px;">Sign In</a>';
+                    window.location.assign('/auth/login');
                     return;
                 }
                 if (!res.ok) throw new Error('Status query failed (' + res.status + ')');
@@ -512,7 +501,6 @@
 
         function renderPortal(data) {
             currentUser = data.principal;
-            document.getElementById('login-section').style.display = 'none';
             document.getElementById('portal-content').style.display = 'block';
 
             // Top navigation
@@ -537,8 +525,8 @@
                         <span class="stat-value">${escapeHtml(m.display_name || m.member_key)}</span>
                     </div>
                     <div class="stat-item">
-                        <span class="stat-label">Roster Key</span>
-                        <span class="stat-value"><code>${escapeHtml(m.member_key)}</code></span>
+                        <span class="stat-label">Username</span>
+                        <span class="stat-value"><code>${escapeHtml(m.username || currentUser.username)}</code></span>
                     </div>
                     <div class="stat-item">
                         <span class="stat-label">Access State</span>

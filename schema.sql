@@ -11,8 +11,15 @@ CREATE TABLE IF NOT EXISTS tags (
     entry_gen INTEGER NOT NULL DEFAULT 1
 );
 
+-- `member_key` everywhere (members, tags, jobs, overrides, audit_log) is the
+-- Authentik user `pk` as a decimal string: the one identifier Authentik never
+-- reassigns or lets change. `members.username` is the mutable login name and
+-- is display-only — never join on it. (Databases from before 0.6.0 keyed
+-- rows by username; `sync::migrate_member_keys_to_pk` remaps them at
+-- startup and records the scheme in config.member_key_scheme.)
 CREATE TABLE IF NOT EXISTS members (
     member_key TEXT PRIMARY KEY,
+    username TEXT,
     display_name TEXT,
     phone TEXT,
     active_until TEXT NOT NULL,

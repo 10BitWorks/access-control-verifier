@@ -3,8 +3,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use reqwest::Client;
 use rusqlite::{params, OptionalExtension};
-use serde::Deserialize;
-use std::collections::HashSet;
+use serde::{Deserialize, Deserializer};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +39,12 @@ impl SyncConfig {
             sync_interval_minutes,
         })
     }
+
+    /// True when the Authentik REST credentials are real (not the `dummy`
+    /// placeholder used by offline/test deployments).
+    pub fn is_enabled(&self) -> bool {
+        !self.authentik_token.is_empty() && self.authentik_token != "dummy"
+    }
 }
 
 #[derive(Debug)]
@@ -47,8 +53,36 @@ pub struct SyncStats {
     pub removed: usize,
 }
 
+/// Row counts from the one-shot username → pk remap plus how many users
+/// Authentik knew about when it ran.
+#[derive(Debug)]
+pub struct MigrationStats {
+    pub users_seen: usize,
+    pub migration: super::store::MemberKeyMigration,
+}
+
+/// Accept Authentik's integer `pk` as well as a stringified one, and keep it
+/// as the canonical decimal string every `member_key` column stores.
+fn deserialize_pk<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let pk = match raw {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .ok_or_else(|| serde::de::Error::custom("pk must be a non-negative integer"))?,
+        serde_json::Value::String(s) => {
+            s.trim().parse::<u64>().map_err(serde::de::Error::custom)?
+        }
+        other => return Err(serde::de::Error::custom(format!("unexpected pk: {other}"))),
+    };
+    Ok(pk.to_string())
+}
+
 #[derive(Deserialize, Debug)]
 pub struct AuthentikUser {
+    /// Authentik primary key, decimal string. The stable identity every
+    /// member_key column holds (usernames can change; pk never does).
+    #[serde(deserialize_with = "deserialize_pk")]
+    pub pk: String,
     pub username: String,
     pub name: Option<String>,
     /// Raw authentik user attributes. The phone shown on the SUN tap landing
@@ -90,7 +124,7 @@ pub struct AuthentikResponse {
 }
 
 pub async fn run_sync_cycle(store: Arc<Mutex<Store>>, config: &SyncConfig) -> Result<SyncStats> {
-    let users = match fetch_all_users(config).await {
+    let users = match fetch_group_users(config).await {
         Ok(users) => users,
         Err(err) => {
             tracing::warn!(error = %err, "authentik sync fetch failed");
@@ -108,11 +142,30 @@ pub async fn run_sync_cycle(store: Arc<Mutex<Store>>, config: &SyncConfig) -> Re
     }
 }
 
-async fn fetch_all_users(config: &SyncConfig) -> Result<Vec<AuthentikUser>> {
-    let client = Client::builder()
+fn http_client() -> Result<Client> {
+    Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .build()
-        .context("Failed to build HTTP client")?;
+        .context("Failed to build HTTP client")
+}
+
+/// Members of the configured Authentik group, every page.
+async fn fetch_group_users(config: &SyncConfig) -> Result<Vec<AuthentikUser>> {
+    fetch_users(
+        config,
+        &[("groups_by_name", config.authentik_group.clone())],
+    )
+    .await
+}
+
+/// Page through `/api/v3/core/users/` with `extra_query` filters applied.
+/// An empty slice lists every user Authentik knows — what the pk migration
+/// needs, since tags of ex-members must remap too.
+pub async fn fetch_users(
+    config: &SyncConfig,
+    extra_query: &[(&str, String)],
+) -> Result<Vec<AuthentikUser>> {
+    let client = http_client()?;
 
     let base = config.authentik_url.trim_end_matches('/');
     let url = format!("{}/api/v3/core/users/", base);
@@ -121,13 +174,14 @@ async fn fetch_all_users(config: &SyncConfig) -> Result<Vec<AuthentikUser>> {
 
     loop {
         let page_str = page.to_string();
+        let mut query: Vec<(&str, &str)> =
+            extra_query.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        query.push(("page_size", "100"));
+        query.push(("page", page_str.as_str()));
+
         let resp = client
             .get(&url)
-            .query(&[
-                ("groups_by_name", config.authentik_group.as_str()),
-                ("page_size", "100"),
-                ("page", page_str.as_str()),
-            ])
+            .query(&query)
             .header(
                 "Authorization",
                 format!("Bearer {}", config.authentik_token),
@@ -165,11 +219,37 @@ async fn fetch_all_users(config: &SyncConfig) -> Result<Vec<AuthentikUser>> {
     Ok(users)
 }
 
+/// Resolve one user's `pk` from their username. Portal-login fallback for
+/// an Authentik provider whose `sub_mode` is not `user_id`: the IdP is asked
+/// directly, so a renamed user still resolves (Authentik knows the new
+/// name). `None` when zero or several users match.
+pub async fn lookup_user_pk_by_username(
+    config: &SyncConfig,
+    username: &str,
+) -> Result<Option<String>> {
+    let users = fetch_users(config, &[("username", username.to_string())]).await?;
+    let mut matches = users
+        .into_iter()
+        .filter(|u| u.username == username)
+        .map(|u| u.pk);
+    let pk = matches.next();
+    Ok(if matches.next().is_some() { None } else { pk })
+}
+
 async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Result<SyncStats> {
     tokio::task::spawn_blocking(move || -> Result<SyncStats> {
         let mut guard = store
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
+        if !guard.member_keys_are_pk() {
+            // Writing pk-keyed roster rows next to username-keyed tags would
+            // make every tag look like an ex-member. The startup migration
+            // must win the race; refuse here so the damage never lands.
+            anyhow::bail!(
+                "member_key scheme is still 'username'; refusing to apply a pk-keyed roster \
+                 (restart the verifier so the startup migration can run)"
+            );
+        }
         let acl_expiry_days: i64 = match guard.get_config("acl_expiry_days") {
             Ok(Some(value)) => value.parse().unwrap_or(DEFAULT_ACL_EXPIRY_DAYS),
             _ => DEFAULT_ACL_EXPIRY_DAYS,
@@ -193,11 +273,12 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
                 _ => user.username.clone(),
             };
             let phone = phone_from_attributes(user.attributes.as_ref());
+            let member_key = user.pk.as_str();
 
             let old_active_until: Option<String> = tx
                 .query_row(
                     "SELECT active_until FROM members WHERE member_key = ?1",
-                    params![user.username],
+                    params![member_key],
                     |r| r.get(0),
                 )
                 .optional()
@@ -213,14 +294,15 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
             };
 
             tx.execute(
-                "INSERT INTO members (member_key, display_name, active_until, source, phone)
-                 VALUES (?1, ?2, ?3, 'authentik', ?4)
+                "INSERT INTO members (member_key, username, display_name, active_until, source, phone)
+                 VALUES (?1, ?2, ?3, ?4, 'authentik', ?5)
                  ON CONFLICT(member_key) DO UPDATE SET
+                   username = excluded.username,
                    display_name = excluded.display_name,
                    active_until = excluded.active_until,
                    source = 'authentik',
                    phone = COALESCE(excluded.phone, members.phone)",
-                params![user.username, display_name, active_until, phone],
+                params![member_key, user.username, display_name, active_until, phone],
             )
             .context("Failed to upsert member")?;
 
@@ -229,7 +311,7 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
                     .prepare("SELECT uid FROM tags WHERE member_key = ?1 AND status = 'active'")
                     .context("Failed to prepare tag query")?;
                 let tag_uids: Vec<String> = tag_stmt
-                    .query_map(params![user.username], |r| r.get(0))
+                    .query_map(params![member_key], |r| r.get(0))
                     .context("Failed to query tags for member")?
                     .collect::<Result<Vec<String>, _>>()
                     .context("Failed to collect tag uids")?;
@@ -245,7 +327,7 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
                 }
             }
 
-            seen.insert(user.username.clone());
+            seen.insert(member_key.to_string());
             added_or_updated += 1;
         }
 
@@ -293,6 +375,55 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
     })
     .await
     .context("Sync write task failed")?
+}
+
+/// One-shot migration of a username-keyed database to pk-keyed
+/// `member_key` values (pre-0.6.0 → 0.6.0). Asks Authentik for *every*
+/// user — not just the membership group — so tags of ex-members remap too.
+/// No-op once `config.member_key_scheme = 'pk'`.
+pub async fn migrate_member_keys_to_pk(
+    store: Arc<Mutex<Store>>,
+    config: &SyncConfig,
+) -> Result<MigrationStats> {
+    let already_pk = store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?
+        .member_keys_are_pk();
+    if already_pk {
+        return Ok(MigrationStats {
+            users_seen: 0,
+            migration: super::store::MemberKeyMigration::default(),
+        });
+    }
+
+    let users = fetch_users(config, &[]).await?;
+    let mut username_to_pk: HashMap<String, String> = HashMap::with_capacity(users.len());
+    for user in &users {
+        // Two users can't share a username in Authentik; if the API ever
+        // disagrees, the first wins and the row is left alone rather than
+        // mis-linked.
+        username_to_pk
+            .entry(user.username.clone())
+            .or_insert_with(|| user.pk.clone());
+    }
+    let users_seen = username_to_pk.len();
+
+    let migration =
+        tokio::task::spawn_blocking(move || -> Result<super::store::MemberKeyMigration> {
+            let mut guard = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
+            guard
+                .remap_member_keys_to_pk(&username_to_pk)
+                .context("member_key remap failed")
+        })
+        .await
+        .context("member_key migration task failed")??;
+
+    Ok(MigrationStats {
+        users_seen,
+        migration,
+    })
 }
 
 async fn record_failure(store: Arc<Mutex<Store>>, err: &anyhow::Error) {

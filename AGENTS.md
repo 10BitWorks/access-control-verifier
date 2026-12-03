@@ -19,3 +19,6 @@ Requirements the owner has stated. Keep them true when touching the same code.
 ## Working in this repo
 - Build/test with `CC=gcc cargo test` (this Guix host has no `cc` binary; `cc-rs` needs `CC`).
 - CI runs `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`; keep both clean.
+- The local toolchain (Guix rustc 1.93) is older than CI's `dtolnay/rust-toolchain@stable` (clippy 1.100 as of 2026-12). Local clippy being clean does not guarantee CI: validate with a PR's CI run before pushing to `main` (e.g. `result_large_err` only fired on CI).
+- `cargo-audit` in CI has been red since 0.5.4 on dependency advisories (cookie, libsqlite3-sys, url, tokio, chrono-unmaintained) — not caused by feature work; raise it rather than ignoring new ones.
+- Release flow: tag `vX.Y.Z` on `main` → `docker.yml` publishes `ghcr.io/10bitworks/access-control-verifier:X.Y.Z` → on `link-docker` (`/opt/access-control-verifier`) swap the image tag in `compose.yaml` and `docker compose pull && docker compose up -d`. Helper scripts from the 0.6.0 rollout live in `/opt/access-control-verifier/backups/` (deploy with auto-rollback, post-deploy verification, Authentik Sub mode show/set).

@@ -1266,7 +1266,9 @@ async fn consult_ack_does_not_advance_outbox_watermark() {
         let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
         if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
             if p.topic == "keygate/v2/door-consult-wm/ack" {
-                let ack = device.on_ack_received(&p.payload, 1500).expect("ack parsed");
+                let ack = device
+                    .on_ack_received(&p.payload, 1500)
+                    .expect("ack parsed");
                 assert_eq!(ack.tap_id, tap_b_id);
                 got_consult_ack = true;
                 break;
@@ -1302,7 +1304,9 @@ async fn consult_ack_does_not_advance_outbox_watermark() {
         let res = tokio::time::timeout(Duration::from_millis(500), eventloop.poll()).await;
         if let Ok(Ok(Event::Incoming(Incoming::Publish(p)))) = res {
             if p.topic == "keygate/v2/door-consult-wm/ack" {
-                let ack = device.on_ack_received(&p.payload, 1600).expect("ack parsed");
+                let ack = device
+                    .on_ack_received(&p.payload, 1600)
+                    .expect("ack parsed");
                 if ack.tap_id == "door-consult-wm:100" {
                     got_report_ack = true;
                     break;
@@ -1357,7 +1361,10 @@ async fn late_consult_ack_after_pending_clear_does_not_advance_watermark() {
     let ack = device
         .on_ack_received(late_consult_ack.as_bytes(), 1500)
         .expect("late consult ack parses");
-    assert!(ack.entry.is_some(), "sanity: consult-shaped ack carries an entry");
+    assert!(
+        ack.entry.is_some(),
+        "sanity: consult-shaped ack carries an entry"
+    );
 
     // CRITICAL: watermark must NOT have advanced past the offline record
     assert_eq!(
@@ -1370,7 +1377,8 @@ async fn late_consult_ack_after_pending_clear_does_not_advance_watermark() {
     assert_eq!(seq, 100);
 
     // Report ack for :100 (entry=None + counter_floor=0) DOES advance
-    let report_ack = r#"{"tap_id":"door-race:100","entry":null,"counter_floor":0,"time_s":1700000001}"#;
+    let report_ack =
+        r#"{"tap_id":"door-race:100","entry":null,"counter_floor":0,"time_s":1700000001}"#;
     device
         .on_ack_received(report_ack.as_bytes(), 1600)
         .expect("report ack parses");

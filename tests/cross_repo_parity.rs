@@ -428,7 +428,10 @@ fn protocol_contract_covers_entire_firmware_topic_enumeration() {
 
     for line in contract_doc.lines() {
         let line = line.trim();
-        if !line.starts_with('|') || line.starts_with("| :---") || line.starts_with("| Topic Pattern") {
+        if !line.starts_with('|')
+            || line.starts_with("| :---")
+            || line.starts_with("| Topic Pattern")
+        {
             continue;
         }
         let cols: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
@@ -450,7 +453,12 @@ fn protocol_contract_covers_entire_firmware_topic_enumeration() {
     // Verify EVERY enumerated firmware topic is present in the contract
     for op in FIRMWARE_ENUMERATED_TOPICS {
         match op {
-            FirmwareMqttOp::Publish { topic_pattern, file_line, trigger, .. } => {
+            FirmwareMqttOp::Publish {
+                topic_pattern,
+                file_line,
+                trigger,
+                ..
+            } => {
                 let found = contract_entries
                     .iter()
                     .any(|(dir, pat)| *dir == "publish" && *pat == *topic_pattern);
@@ -459,7 +467,12 @@ fn protocol_contract_covers_entire_firmware_topic_enumeration() {
                     "Contract table missing publication row for topic: {topic_pattern} (cited at {file_line}, trigger: {trigger})"
                 );
             }
-            FirmwareMqttOp::Subscribe { topic_pattern, file_line, trigger, .. } => {
+            FirmwareMqttOp::Subscribe {
+                topic_pattern,
+                file_line,
+                trigger,
+                ..
+            } => {
                 let found = contract_entries
                     .iter()
                     .any(|(dir, pat)| *dir == "subscribe" && *pat == *topic_pattern);
@@ -475,8 +488,12 @@ fn protocol_contract_covers_entire_firmware_topic_enumeration() {
     let mut stale_or_aspirational = Vec::new();
     for (dir, topic_pattern) in &contract_entries {
         let found = FIRMWARE_ENUMERATED_TOPICS.iter().any(|op| match op {
-            FirmwareMqttOp::Publish { topic_pattern: p, .. } => *dir == "publish" && p == topic_pattern,
-            FirmwareMqttOp::Subscribe { topic_pattern: p, .. } => *dir == "subscribe" && p == topic_pattern,
+            FirmwareMqttOp::Publish {
+                topic_pattern: p, ..
+            } => *dir == "publish" && p == topic_pattern,
+            FirmwareMqttOp::Subscribe {
+                topic_pattern: p, ..
+            } => *dir == "subscribe" && p == topic_pattern,
         });
         if !found {
             stale_or_aspirational.push((*dir, *topic_pattern));
@@ -496,4 +513,3 @@ fn protocol_contract_covers_entire_firmware_topic_enumeration() {
         stale_or_aspirational
     );
 }
-

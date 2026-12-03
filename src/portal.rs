@@ -442,7 +442,12 @@ fn oidc_client(
         .set_redirect_uri(redirect_url))
 }
 
-async fn fetch_discovery(state: &PortalState, cfg: &OidcConfig) -> Result<OpenIdConfig, Response> {
+/// Discovery document, or a ready-made error response. Boxed because
+/// `Response` is large (clippy `result_large_err`).
+async fn fetch_discovery(
+    state: &PortalState,
+    cfg: &OidcConfig,
+) -> Result<OpenIdConfig, Box<Response>> {
     let discovery_url = format!("{}/.well-known/openid-configuration", cfg.issuer);
     let res = state
         .http_client
@@ -451,15 +456,17 @@ async fn fetch_discovery(state: &PortalState, cfg: &OidcConfig) -> Result<OpenId
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to reach OIDC issuer");
-            (StatusCode::BAD_GATEWAY, "Failed to reach OIDC issuer").into_response()
+            Box::new((StatusCode::BAD_GATEWAY, "Failed to reach OIDC issuer").into_response())
         })?;
     if !res.status().is_success() {
         tracing::error!(status = %res.status(), "OIDC discovery failed");
-        return Err((StatusCode::BAD_GATEWAY, "OIDC discovery HTTP failure").into_response());
+        return Err(Box::new(
+            (StatusCode::BAD_GATEWAY, "OIDC discovery HTTP failure").into_response(),
+        ));
     }
     res.json().await.map_err(|e| {
         tracing::error!(error = %e, "Failed to parse OIDC discovery");
-        (StatusCode::BAD_GATEWAY, "OIDC discovery parse error").into_response()
+        Box::new((StatusCode::BAD_GATEWAY, "OIDC discovery parse error").into_response())
     })
 }
 
@@ -1173,7 +1180,7 @@ async fn auth_login(
 
     let discovery = match fetch_discovery(&state, cfg).await {
         Ok(d) => d,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let client = match oidc_client(cfg, &discovery) {
         Ok(c) => c,
@@ -1317,7 +1324,7 @@ async fn auth_callback(
 
     let discovery = match fetch_discovery(&state, cfg).await {
         Ok(d) => d,
-        Err(resp) => return *Box::new(resp),
+        Err(resp) => return *resp,
     };
     let client = match oidc_client(cfg, &discovery) {
         Ok(c) => c,

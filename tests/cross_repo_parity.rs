@@ -316,6 +316,16 @@ pub const FIRMWARE_ENUMERATED_TOPICS: &[FirmwareMqttOp] = &[
         file_line: "src/node.rs:1036,1786",
         trigger: "OTA erase progress, completion, error, or gap hold (awaiting {written})",
     },
+    // Doorbell card (text BELL tapped): the reader rings the bell itself.
+    // Topic/payload constants live in src/bell.rs; the pump publishes ahead
+    // of the v2/outbox work (keygate-esp-access-devices 3c59215).
+    FirmwareMqttOp::Publish {
+        topic_pattern: "bell",
+        qos: 1,
+        retained: false,
+        file_line: "src/bell.rs:27,35 src/node.rs:1869,1880",
+        trigger: "Doorbell card tap: BELL_OUTBOUND drained, request younger than 3 s",
+    },
     FirmwareMqttOp::Publish {
         topic_pattern: "keygate/v2/{id}/hello",
         qos: 1,

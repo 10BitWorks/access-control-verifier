@@ -44,7 +44,8 @@ Targets / topic sets:
     gate    publish:   access/{id}/auth, access/{id}/presence, access/{id}/log,
                        access/{id}/ota/status,
                        keygate/v2/{id}/hello, keygate/v2/{id}/tap,
-                       keygate/v2/{id}/report, keygate/v2/{id}/diag
+                       keygate/v2/{id}/report, keygate/v2/{id}/diag,
+                       bell
             subscribe: access/{id}/cmd, access/{id}/acl, access/{id}/presence,
                        access/{id}/ota/meta, access/{id}/ota/data,
                        access/{id}/ota/end,
@@ -53,6 +54,11 @@ Targets / topic sets:
     writer  gate topics plus publish+subscribe writer/{id}/job,
             publish writer/{id}/claim, publish writer/{id}/done
     both    explicit gate+writer union (same topic set as writer)
+
+    `bell` (publish, every role) is the doorbell: firmware >= 3c59215 rings
+    it when a card holding the text BELL is tapped. The topic is shared (no
+    {id}). With deny_action = ignore a missing rule PUBACKs and drops
+    silently, so onboard readers with this helper rather than by hand.
 
     Commission hardening note (D3): keygate/v2/{id}/commission is SUBSCRIBE-ONLY
     for the device and PUBLISH-ONLY for the verifier principal.
@@ -249,6 +255,8 @@ fn rule(action: Action, topic: String) -> AclRule {
 /// - v2 device rules:
 ///     - Publish: `keygate/v2/{id}/hello`, `keygate/v2/{id}/tap`, `keygate/v2/{id}/report`, `keygate/v2/{id}/diag`
 ///     - Subscribe: `keygate/v2/{id}/ack`, `keygate/v2/{id}/sync`, `keygate/v2/{id}/commission`, `keygate/v2/{id}/diag/drain`
+/// - Doorbell (every role): Publish `bell` — firmware >= 3c59215 rings it for a
+///   card holding the text BELL (see docs/protocol-contract.md).
 ///
 /// COMMISSION HARDENING (Plan D3):
 /// `keygate/v2/{id}/commission` is strictly SUBSCRIBE-ONLY for device principals.
@@ -283,6 +291,9 @@ pub fn build_acl_rules(device_id: &str, role: Role) -> Vec<AclRule> {
             Action::Subscribe,
             format!("keygate/v2/{device_id}/diag/drain"),
         ),
+        // Doorbell: a card holding the text BELL makes the reader publish
+        // here (firmware >= 3c59215). Shared topic, every role.
+        rule(Action::Publish, "bell".to_owned()),
     ];
     if matches!(role, Role::Writer | Role::Both) {
         rules.push(rule(Action::Publish, format!("writer/{device_id}/job")));
@@ -609,14 +620,15 @@ mod tests {
     #[test]
     fn gate_role_has_legacy_and_v2_rules_with_exact_actions() {
         let rules = build_acl_rules("gate-01", Role::Gate);
-        // Canonical live device rule set: 20 rules total
+        // Canonical live device rule set: 19 rules for gate
         // 4 legacy gate base (auth/presence pub, cmd/acl sub)
         // + 2 log/presence (log pub, presence sub)
         // + 4 ota (ota/meta sub, ota/data sub, ota/end sub, ota/status pub)
         // + 4 v2 publish (hello, tap, report, diag)
         // + 4 v2 subscribe (ack, sync, commission, diag/drain)
-        // = 18 rules for gate, or 20 when comparing to live keygate-frontdoor
-        assert_eq!(rules.len(), 18);
+        // + 1 doorbell (publish bell)
+        // = 19 rules for gate, 23 for writer/both (live keygate-frontdoor)
+        assert_eq!(rules.len(), 19);
 
         // Legacy access rules
         assert!(rules.iter().any(|r| r.action == Action::Publish
@@ -681,6 +693,14 @@ mod tests {
             "device must NEVER have publish permission on commission topic"
         );
 
+        // Doorbell: every role may ring (shared topic, no device id)
+        assert!(
+            rules.iter().any(|r| r.action == Action::Publish
+                && r.topic == "bell"
+                && r.permission == "allow"),
+            "missing doorbell publish rule on bell"
+        );
+
         // No writer rules in gate role
         assert!(rules.iter().all(|r| !r.topic.starts_with("writer/")));
     }
@@ -688,8 +708,9 @@ mod tests {
     #[test]
     fn writer_role_adds_job_topics_in_both_directions_and_claim_done_pub() {
         let rules = build_acl_rules("w-01", Role::Writer);
-        // 18 base (legacy + ota + v2) + 4 writer (job pub/sub, claim pub, done pub) = 22 rules
-        assert_eq!(rules.len(), 22);
+        // 19 base (legacy + ota + v2 + doorbell) + 4 writer (job pub/sub,
+        // claim pub, done pub) = 23 rules
+        assert_eq!(rules.len(), 23);
 
         // Base sets are preserved
         assert!(rules.iter().any(|r| r.topic == "access/w-01/auth"));
@@ -720,10 +741,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_keygate_frontdoor_rules_match_exact_22_rule_set() {
+    fn canonical_keygate_frontdoor_rules_match_exact_23_rule_set() {
         // ACL sets derive from the contract table; the live broker set was wrong twice.
         let rules = build_acl_rules("keygate-frontdoor", Role::Writer);
-        assert_eq!(rules.len(), 22);
+        assert_eq!(rules.len(), 23);
 
         // Derive the expected device rules directly from docs/protocol-contract.md table.
         // Every row where Publisher matches Device => Action::Publish
@@ -760,7 +781,7 @@ mod tests {
         }
 
         let full_expected = expected_rules;
-        assert_eq!(full_expected.len(), 22);
+        assert_eq!(full_expected.len(), 23);
 
         for (action, topic) in &full_expected {
             assert!(
@@ -897,7 +918,7 @@ mod tests {
         let arr = value.as_array().expect("array body");
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["username"], "gate-07");
-        assert_eq!(arr[0]["rules"].as_array().expect("rules").len(), 18);
+        assert_eq!(arr[0]["rules"].as_array().expect("rules").len(), 19);
     }
 
     #[test]

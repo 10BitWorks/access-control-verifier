@@ -30,7 +30,7 @@ Requirements the owner has stated. Keep them true when touching the same code.
 - Never test ACLs from the broker host itself: EMQX's default file rule allows `127.0.0.1` everything.
 
 ## Doorbell card
-- A plain card holding the text `BELL` (NDEF Text record or raw block ASCII, case-insensitive whole word) rings the bell when tapped on a reader: the reader publishes `bell` itself with the shave-and-a-haircut CSV; the relay is never touched and the verifier is not involved.
+- A plain card holding the keyword `BELL` (house pattern) or a valid ring pattern of its own (comma-separated ms, 1..=32 tokens, each ≤ 5000 ms, total ≤ 20000 ms, even index rings / odd pauses) rings the bell when tapped on a reader, as an NDEF Text record or raw block ASCII. The reader publishes `bell` itself with the card's canonical CSV; the relay is never touched and the verifier is not involved.
 - Reader principals need `publish bell`. With `deny_action: ignore` a missing rule PUBACKs and drops silently — the device log still says `bell: rang`.
 
 ## OTA pushes to readers

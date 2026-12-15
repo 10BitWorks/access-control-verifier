@@ -267,31 +267,35 @@ Register the verifier in Uptime Kuma to monitor the health endpoint: `GET /healt
 
 ### Doorbell card (`BELL`) — reader firmware ≥ 3c59215
 
-> **Status 2026-12-15 01:55 CST:** rolled out to the front door. Reader
-> `keygate-frontdoor` runs `4917430` (probation confirmed), its ACL has the
-> `publish bell` rule (23 rules; previous set saved at
-> `/root/acl-keygate-frontdoor-before-bell.json` on the broker), and a ring
-> published as that principal from the members VLAN was delivered to `bell`
-> (negative control on another device's `cmd` topic was dropped).
-> **Not yet exercised: a real BELL card** — no card was at the bench, so the
-> Classic sector scan and the 7-byte-UID auth fix await a physical tap.
+> **Status 2026-12-15 03:3x CST:** rolled out and working on the front door.
+> Reader `keygate-frontdoor` on `49220d8` (later: pattern-card build) rings
+> from a real NFC Tools BELL card — `bell keyword found in sector 1` then
+> `bell: rang (+53 ms since tap)`. Owner supplied the house rhythm:
+> `200,100,100,100,100,100,200,100,100,400,200,100,200`. The scan bug that
+> blocked the first taps (sector 1 never tried with the NDEF key, card not
+> re-activated after a failed auth) is fixed in `49220d8`; the reader was
+> moved to the authenticated broker port 1884 in `48988cf`.
 > Observed during the ring test: `esp_bell` came back on a new TCP session
 > right after the ring, i.e. it likely resets while driving its relay. If it
 > only plays the first ding, that is a BELL hardware/firmware issue, not the
 > reader's.
 
 There is no doorbell button outside. A plain card holding the text `BELL`
-rings the shop doorbell when tapped on the front-door reader. The reader
-publishes to `bell` itself (QoS 1, payload
-`200,250,100,150,100,150,200,500,200,300,250,350,400,500` = "shave and a
-haircut"); the bell (`10BitWorks/BELL`, client `esp_bell`, subscribes
-`bell` QoS 0) plays it. The verifier is not involved and the relay is never
-touched.
+(or a ring pattern of its own) rings the shop doorbell when tapped on the
+front-door reader. The reader publishes to `bell` itself (QoS 1); the bell
+(`10BitWorks/BELL`, client `esp_bell`, subscribes `bell` QoS 0) plays the
+CSV of milliseconds as ring, pause, ring, pause … The verifier is not
+involved and the relay is never touched.
 
 - **Make a card:** any default-key MIFARE Classic 1K/4K (or
-  Ultralight/NTAG21x). Write `BELL` as an NDEF text record (NFC Tools / NXP
-  TagWriter) or as plain text into a data block (MIFARE Classic Tool).
-  Case-insensitive whole word: `bell` works, `DOORBELL` does not.
+  Ultralight/NTAG21x). Write as an NDEF text record (NFC Tools / NXP
+  TagWriter) or plain text into a data block (MIFARE Classic Tool):
+  - `BELL` (any case) → house pattern
+    `200,100,100,100,100,100,200,100,100,400,200,100,200`;
+  - a pattern of your own: comma-separated ms, e.g. `400,200,100,150`.
+    1..=32 tokens, each 1..=5000 ms, total ≤ 20000 ms; even index rings,
+    odd pauses. Anything else (`DOORBELL`, `BEEP`, `0`, `200,,100`) does
+    not ring.
 - **Broker ACL:** the reader principal needs `publish` on `bell`. Existing
   readers do **not** have it (the 22-rule set); add it before or with the
   firmware. Built-in-database rules are replaced wholesale, so back the
@@ -313,7 +317,7 @@ touched.
 - **Test without a card:** publish the payload as any client allowed on
   `bell` (e.g. the `guest` principal) and listen for the bell:
   ```bash
-  mosquitto_pub -h 10.7.1.106 -p 1883 -t bell -m '200,250,100,150,100,150,200,500,200,300,250,350,400,500' -q 1
+  mosquitto_pub -h 10.7.1.106 -p 1883 -t bell -m '200,100,100,100,100,100,200,100,100,400,200,100,200' -q 1
   ```
 - **Device log:** `bell card uid=<hex> — ringing (...)`, then
   `bell: rang (+N ms since tap)`. A card that says BELL also writes the
@@ -918,7 +922,7 @@ Stage S2 transitions the keygate EMQX broker (`10.7.1.106`) from open access to 
 > - Probing note: EMQX's default file rule `{allow, {ipaddr, "127.0.0.1"}, all, [...]}` allows a client on the broker host everything — never test ACLs from loopback.
 > - **Why it is off (EMQX log):** `esp_bell` (no credentials in its firmware) was rejected every minute (`authentication_failure … bad_username_or_password`) from 2026-11-24 21:51; authn was switched off at 21:55:27, four seconds after the last failure.
 > - **Owner policy (2026-12-15) — this supersedes the S2 "Authentication: ON" goal below:** the broker is **open by default**. Any client, with any or no username and no password, may publish/subscribe any topic (ring `bell`, watch `access/#` and `keygate/v2/#`). Only **keygate control topics opt in to auth**: publishing to them, and a few subscriptions that carry secrets, require a *verified* principal. Makers must never need an account. Everyone on the LAN is treated as relatively trusted; the gate exists to keep keygate control from being accident-prone, not to defend against a determined insider.
-> - **What is missing today:** the gate itself. The deny list only applies to clients nobody can impersonate — and anyone can claim a username (verified above). The design that delivers the policy, using only primitives this EMQX 6.2 install exposes (`GET /api-docs/swagger.json`), is in "Broker access: open by default, keygate topics opt in" at the end of this section. **Not applied yet** (owner sign-off pending).
+> - **Applied 2026-12-15 (see 6.7):** the open-by-default / keygate-opt-in design below is live on the broker: authenticator ON, `tcp:keygate` (:1884) authenticated for verifier/reader/ops, maker listeners (1883/8883/8083/8084) open with `enable_authn: false`, file ACL moved in front and ending in a listener-scoped allow. Verified from the members VLAN: anonymous can ring `bell` and watch `access/#`/`keygate/v2/#`, cannot publish `keygate/v2/#` or subscribe `commission`/`writer` job/`ota/data`; a claimed username on 1883 buys nothing; 1884 refuses anonymous/wrong passwords and honours the real principal passwords.
 
 **Policy & Architecture**:
 - **Single Listener (:1883)**:
@@ -1194,7 +1198,8 @@ All administrative tools, operational scripts, and member tools connecting over 
 
 Owner policy (2026-12-15): the broker stays open — any client, any or no
 username, no password, may use any topic. Only keygate control topics opt
-in to auth. **Proposed design; not applied (owner sign-off pending).** Every
+in to auth. **APPLIED 2026-12-15** (end state and verification below);
+the text that follows was the proposal, kept for the reasoning. Every
 primitive below is exposed by this EMQX 6.2 install (`GET
 /api-docs/swagger.json`): per-listener `enable_authn`, new TCP listeners,
 `{listener, "<id>"}` conditions in the file ACL, and source reordering
@@ -1275,6 +1280,19 @@ port.
 authorization for the database lookup to be bypassable — that is exactly
 what the 2026-12-14 probe showed with the global authenticator off, and
 why the file source has to sit in front.
+
+**Applied end state (2026-12-15):**
+
+- Listeners (runtime truth in `/var/lib/emqx/configs/cluster.hocon`; the REST `GET /listeners` omits `enable_authn`): `tcp:default` 1883, `ssl:default` 8883, `ws:default` 8083, `wss:default` 8084 → `enable_authn = false`; `tcp:keygate` 1884 → `enable_authn = true`; authenticator `password_based:built_in_database` enabled.
+- Authz sources: `['file', 'built_in_database']`. File rules (previous file saved at `/root/acl-file-before-open-by-default.json`; rollback `python3 /root/emqx_authz_swap.py rollback /root/acl-file-before-open-by-default.json`): EMQX defaults (dashboard, loopback, `$SYS` denies), then three rules for the maker listeners `{'or', [{listener, "tcp:default"}, {listener, "ssl:default"}, {listener, "ws:default"}, {listener, "wss:default"}]}` — deny publish (`access/+/auth|cmd|acl|presence|log|ota/#`, `writer/+/job|claim|done`, `keygate/v2/#`), deny subscribe (`access/+/ota/#`, `writer/+/job|claim|done`, `keygate/v2/+/commission`), allow all `["#"]`. No trailing `{allow, all}`. `keygate/v2/+/sync` is deliberately OPEN to makers (owner decision). The `{'or', [...]}` atom must be quoted — bare `or` is an Erlang keyword and fails validation. The built-in-database per-principal rules (verifier 12, keygate-frontdoor 23, keygate-ops 6, guest 3, bell 1) are unchanged and now reachable only from `tcp:keygate`.
+- Passwords: `verifier` = its `MQTT_PASSWORD` in `/opt/access-control-verifier/.env`; `keygate-frontdoor` rotated (32-hex in `/root/keygate-frontdoor-mqtt.env` on the broker; embedded in reader `144978f`; the local gitignored `.env.frontdoor` holds the same); `keygate-ops` rotated (`/root/keygate-ops-mqtt.env` on the broker). `guest` / `bell` users stay in the authenticator DB but are unused for anonymous access.
+- Verifier: `MQTT_PORT=1884` in `/opt/access-control-verifier/.env` (backup `.env.before-1884.bak`), container recreated; session survived the cutover, 0 MQTT errors.
+- Reader: `keygate-frontdoor` built with `KEYGATE_CHIP=esp32 KEYGATE_ENV=.env.frontdoor` (`MQTT_PORT=1884` + rotated password), image `keygate-frontdoor-144978f.bin`, OTA'd (hello-confirmed); reconnected on `tcp:keygate` and kept its session through the ACL and authn cutover.
+- `esp_bell` and other maker clients stay on 1883 anonymously — no BELL firmware change.
+- OTA pushes to the front door now go through the authenticated listener: `python3 scripts/ota-push.py <image> keygate-frontdoor 10.7.1.106 --port 1884 --prod --user keygate-ops --pass "$KEYGATE_OPS_MQTT_PASSWORD"` (run where the ops password is known, e.g. the broker host).
+- Helpers left on the broker host (`/root`): `emqx_acl.py` (per-principal rules show / add-bell), `emqx_user_pw.py` (list / set / gen authenticator passwords — never prints them), `emqx_listener.py` (show / add-keygate / authn / rm-keygate), `emqx_authz_swap.py` (apply / show / rollback file rules), `emqx_authn_toggle.py` (enable / disable / show authenticator), `oneuptime_mon.py` (monitor pause / resume); backups `acl-keygate-frontdoor-before-bell.json`, `acl-file-before-open-by-default.json`, `keygate-frontdoor-mqtt.env`, `keygate-ops-mqtt.env`.
+- Verification from the members VLAN (never loopback — the loopback rule allows everything): anonymous 1883 subscribe `bell` / `access/+/log` / `keygate/v2/+/sync` granted, `commission` / `writer/+/job` / `access/+/ota/data` refused; anonymous 1883 publish `oc/*` delivered, `keygate/v2/*` dropped; claimed `verifier` / `keygate-frontdoor` on 1883 dropped / refused on every keygate topic; 1884 anonymous and wrong / empty passwords → CONNACK refused; 1884 `verifier` and `keygate-frontdoor` real passwords → connected, DB rules honoured (`access/oc-nonexistent/cmd` delivered for verifier, reader `diag` delivered).
+- Residual: the `guest` password in the wiki is no longer needed by makers (wiki still to update); EMQX's loopback default rule still allows everything from the broker host; 1883 clients can still assert any username — the file rules make that irrelevant.
 
 #### 6.8 OTA pushes: confirm by hello, not the banner (2026-12-15)
 

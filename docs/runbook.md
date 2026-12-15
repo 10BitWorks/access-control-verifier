@@ -1350,6 +1350,23 @@ verifier's verdict (`denied` / `expired`), and the ring log on
 `DENY (+N ms since tap): inactive` on 0.6.1 + pre-`c0f9a0a` firmware, and
 `DENY (+N ms since tap): expired` on `c0f9a0a`.
 
+Confirmed in the field at 13:48 local on 2026-12-15 (`c0f9a0a` + 0.6.1),
+same tag, same door:
+
+```
+[tap] misread debounce exhausted — committing unknown_tag deny
+[wal] append tap_seq:27
+tap local=deny/unknown_tag
+DENY (+478 ms since tap): expired
+[piezo] play verdict Denied (immediate)
+```
+
+The latch stayed locked. Note what the log also shows: `tap_seq:27` was a
+**reused id** — the verifier replayed a `granted` from 2026-10-31 for it
+(see §6.10) and only the firmware's `expired` verdict kept the door shut.
+The local path had denied as `unknown_tag` after the misread debounce, so
+both paths agreed by different routes.
+
 Two things this does not fix:
 
 - A granted tap leaves no outcome row. Consult and report share a tap_id
@@ -1363,5 +1380,50 @@ Two things this does not fix:
   that requires driving `active_until` from the CiviCRM membership end
   date (the verifier currently never reads it) and pruning the group on a
   timer instead of only at Authentik login.
+
+#### 6.10 A reused tap_id replayed an old verdict (2026-12-15, 0.6.2)
+
+The reader numbers taps from its outbox: `next_tap_seq` is the highest
+`tap_seq` present at boot plus one, and the tap_id is `<device>:<seq>`.
+Compaction erases the whole outbox and rewrites only unacked records, so
+an outbox that was fully acknowledged and then compacted comes back
+**empty** — and numbering restarts at 1. The verifier answered any
+repeated tap_id with the stored verdict, on the assumption that a repeat
+is a retry (QoS1 redelivery, outbox replay after reboot).
+
+Field case, minutes after the 0.6.1 OTA: the reader appended
+`keygate-frontdoor:23`, an id a tap from **2026-10-31** already owned
+(`uid 04754f621e1890`, counter 40, `granted`). The verifier replayed that
+October grant, the relay fired at +290 ms, and no row was written for the
+live tap — the consult was never evaluated, so the audit trail lost it
+entirely. (The live tap then denied at 13:48 on the new firmware, because
+the ack still carried no expiry.)
+
+Fixed in two halves, both needed:
+
+- Verifier **0.6.2**: a repeat is a retry only when uid **and** counter
+  match. Anything else is a collision — record a `tap_id_collision`
+  anomaly, judge the tap on its own evidence, and store it under
+  `<tap_id>#<counter>` so it stays auditable. The ack still echoes the
+  original tap_id, which the device's outbox watermark keys off.
+- Reader firmware (**`d7fa3aa`** merged): an append-only sequence-mark
+  log in the reserved scratch region (`0x3E000..0x40000`, two sectors,
+  16 B `magic|seq|crc32` records) survives compaction and reboot, so the
+  number only ever moves forward. Boot takes `max(outbox scan, mark) + 1`.
+  Marks append into one sector and rotate to the other when it fills; a
+  torn write costs one mark, and a dirty slot is skipped rather than
+  written over (NOR is 1→0 only).
+
+A collision is now harmless, but the reader still needs the OTA for ids to
+stop colliding in the first place.
+
+Residual gap: the 0.6.1 projection change (missing `members` row → revoked)
+only reaches a device when that entry is **re-emitted**. Entries already
+cached on a reader keep their old flags, so a lapsed member's cached entry
+still carries its invented expiry and would grant if the verifier were
+unreachable. An authoritative reader (`offline_verify=1`) waits for the
+consult ack, which now denies, so the door is safe while the verifier is
+up; closing the offline path needs the CiviCRM end date driving
+`active_until` (below) and a re-emit of every tag after a projection change.
 
 

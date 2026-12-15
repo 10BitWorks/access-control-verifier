@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 
 CREATE TABLE IF NOT EXISTS tap_reports (
-    tap_id TEXT PRIMARY KEY,
+    tap_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
     uid TEXT NOT NULL,
     counter INTEGER NOT NULL,
@@ -89,7 +89,8 @@ CREATE TABLE IF NOT EXISTS tap_reports (
     dev_ts TEXT,
     recv_ts TEXT NOT NULL,
     key_version INTEGER,
-    kind TEXT NOT NULL
+    kind TEXT NOT NULL,
+    PRIMARY KEY (tap_id, kind)
 );
 
 CREATE TABLE IF NOT EXISTS anomalies (

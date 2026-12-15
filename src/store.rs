@@ -263,6 +263,46 @@ impl Store {
             )?;
         }
 
+        // v0.6.4: tap_reports is keyed on (tap_id, kind). The consult and the
+        // final-outcome report share a tap_id by design, so a tap_id-only
+        // primary key made the ingest treat the reader's report as a
+        // redelivery of its own consult and drop it: the door's actual
+        // outcome was recorded nowhere (2026-12-15: the consult row said
+        // `denied` while the latch was open, and nothing contradicted it).
+        // Redeliveries still collapse under the new key — they repeat both
+        // the tap_id and the kind.
+        let kind_in_pk: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tap_reports') WHERE name = 'kind' AND pk > 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        if !kind_in_pk {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE tap_reports_new (
+                    tap_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    uid TEXT NOT NULL,
+                    counter INTEGER NOT NULL,
+                    decision TEXT,
+                    reason TEXT,
+                    time_uncertain INTEGER NOT NULL DEFAULT 0,
+                    dev_ts TEXT,
+                    recv_ts TEXT NOT NULL,
+                    key_version INTEGER,
+                    kind TEXT NOT NULL,
+                    PRIMARY KEY (tap_id, kind)
+                 );
+                 INSERT INTO tap_reports_new
+                     SELECT tap_id, device_id, uid, counter, decision, reason,
+                            time_uncertain, dev_ts, recv_ts, key_version, kind
+                     FROM tap_reports;
+                 DROP TABLE tap_reports;
+                 ALTER TABLE tap_reports_new RENAME TO tap_reports;
+                 COMMIT;",
+            )?;
+        }
+
         Ok(())
     }
 
@@ -1585,12 +1625,16 @@ impl Store {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-        // 1. Check for duplicate tap_id
+        // 1. Check for a duplicate of this message. The key is (tap_id,
+        //    kind): a redelivered consult or report repeats both, so it
+        //    collapses here, while the reader's final-outcome report — which
+        //    deliberately shares the consult's tap_id — is stored as its own
+        //    row instead of being swallowed as a "duplicate" (v0.6.4).
         let existing: Option<TapReportRow> = tx
             .query_row(
                 "SELECT tap_id, device_id, uid, counter, decision, reason, time_uncertain, dev_ts, recv_ts, key_version, kind
-                 FROM tap_reports WHERE tap_id = ?1",
-                params![report.tap_id],
+                 FROM tap_reports WHERE tap_id = ?1 AND kind = ?2",
+                params![report.tap_id, report.kind],
                 |r| {
                     Ok(TapReportRow {
                         tap_id: r.get(0)?,
@@ -1710,8 +1754,83 @@ impl Store {
             ],
         )?;
 
+        // 6. Verdict agreement. A consult carries the verifier's decision and
+        //    a report carries the reader's; for an online authoritative
+        //    reader they agree, so a disagreement means the reader acted on a
+        //    stale roster (multi-day offline past a member's synced expiry,
+        //    or a member provisioned elsewhere that has not synced yet).
+        //    That divergence is exactly what must be visible: on 2026-12-15
+        //    the stored consult said `denied` while the latch was open, and
+        //    nothing in the database said otherwise. Checked in both arrival
+        //    orders; a missing counterpart (offline tap that never consulted,
+        //    report racing ahead of its consult) simply matches nothing.
+        if let (Some(mine), Some((verifier, verifier_reason))) = (
+            report.decision,
+            Self::counterpart_decision(
+                &tx,
+                report.device_id,
+                report.uid,
+                report.counter,
+                report.kind,
+            )?,
+        ) {
+            if mine != verifier.as_str() {
+                tx.execute(
+                    "INSERT INTO anomalies (ts, device_id, uid, kind, detail)
+                     VALUES (?1, ?2, ?3, 'verdict_mismatch', ?4)",
+                    params![
+                        report.recv_ts,
+                        report.device_id,
+                        report.uid,
+                        format!(
+                            "tap_id={}; verifier={} ({}) vs keygate={} ({})",
+                            report.tap_id,
+                            verifier,
+                            verifier_reason,
+                            mine,
+                            report.reason.unwrap_or("-"),
+                        ),
+                    ],
+                )?;
+            }
+        }
+
         tx.commit()?;
         Ok(IngestReportOutcome::Ingested)
+    }
+
+    /// The decision of the counterpart message for the same tap event: for a
+    /// consult, the reader's report; for a report, the verifier's consult.
+    /// Matched on device + uid + counter rather than tap_id alone, so a
+    /// collision-stored consult (`<tap_id>#<counter>`) still pairs with the
+    /// report that carries the original id.
+    fn counterpart_decision(
+        conn: &Connection,
+        device_id: &str,
+        uid: &str,
+        counter: i64,
+        kind: &str,
+    ) -> rusqlite::Result<Option<(String, String)>> {
+        let other_kind = if kind == "consult" {
+            "report"
+        } else {
+            "consult"
+        };
+        conn.query_row(
+            "SELECT decision, reason FROM tap_reports
+             WHERE device_id = ?1 AND uid = ?2 AND counter = ?3 AND kind = ?4
+               AND decision IS NOT NULL
+             ORDER BY recv_ts DESC LIMIT 1",
+            params![device_id, uid, counter, other_kind],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?
+                        .unwrap_or_else(|| "-".to_string()),
+                ))
+            },
+        )
+        .optional()
     }
 
     pub fn conn_mut(&mut self) -> &mut Connection {
@@ -2279,10 +2398,269 @@ mod tests {
         )
     }
 
+    /// v0.6.4: tap_reports keyed on (tap_id, kind). A pre-migration database
+    /// holds only the consult; after the rebuild the reader's report for the
+    /// same tap_id must be storable, and the old row must survive.
+    #[test]
+    fn migration_rekeys_tap_reports_to_tap_id_and_kind() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tap_reports (
+                tap_id TEXT PRIMARY KEY,
+                device_id TEXT NOT NULL,
+                uid TEXT NOT NULL,
+                counter INTEGER NOT NULL,
+                decision TEXT,
+                reason TEXT,
+                time_uncertain INTEGER NOT NULL DEFAULT 0,
+                dev_ts TEXT,
+                recv_ts TEXT NOT NULL,
+                key_version INTEGER,
+                kind TEXT NOT NULL
+            );
+            INSERT INTO tap_reports (tap_id, device_id, uid, counter, decision, reason, recv_ts, kind)
+            VALUES ('door:1', 'door', '04010203040506', 10, 'granted', 'granted', '2026-12-15T10:00:00Z', 'consult');",
+        )
+        .unwrap();
+
+        Store::apply_schema_to(&conn).unwrap();
+
+        let kind_pk: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tap_reports') WHERE name = 'kind' AND pk > 0)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            kind_pk,
+            "kind must be part of the primary key after migration"
+        );
+
+        let mut store = Store { conn };
+        let outcome = store
+            .ingest_tap_report(&report("door:1", "report", Some("granted")))
+            .unwrap();
+        assert!(
+            matches!(outcome, IngestReportOutcome::Ingested),
+            "the report must not be swallowed as a duplicate of its consult"
+        );
+        let rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tap_reports WHERE tap_id = 'door:1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 2, "consult and report coexist under one tap_id");
+    }
+
+    /// A tap's consult and its final-outcome report share a tap_id by design;
+    /// both must be stored. Redeliveries of either still collapse.
+    #[test]
+    fn consult_and_report_coexist_redeliveries_collapse() {
+        let mut store = Store::open(":memory:").unwrap();
+        assert!(matches!(
+            store
+                .ingest_tap_report(&report("door:5", "consult", Some("granted")))
+                .unwrap(),
+            IngestReportOutcome::Ingested
+        ));
+        assert!(matches!(
+            store
+                .ingest_tap_report(&report("door:5", "report", Some("granted")))
+                .unwrap(),
+            IngestReportOutcome::Ingested
+        ));
+
+        // QoS1 redelivery of either message collapses.
+        assert!(matches!(
+            store
+                .ingest_tap_report(&report("door:5", "consult", Some("granted")))
+                .unwrap(),
+            IngestReportOutcome::Duplicate(_)
+        ));
+        assert!(matches!(
+            store
+                .ingest_tap_report(&report("door:5", "report", Some("granted")))
+                .unwrap(),
+            IngestReportOutcome::Duplicate(_)
+        ));
+
+        let rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM tap_reports", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+    }
+
+    /// The 2026-12-15 shape: the verifier denied the consult while the door
+    /// opened. The report must be stored, and the disagreement must be
+    /// visible as an anomaly.
+    #[test]
+    fn contradicting_report_raises_verdict_mismatch() {
+        let mut store = Store::open(":memory:").unwrap();
+        store
+            .ingest_tap_report(&report("door:6", "consult", Some("denied")))
+            .unwrap();
+        store
+            .ingest_tap_report(&report("door:6", "report", Some("granted")))
+            .unwrap();
+
+        let anomalies = store
+            .list_anomalies_filtered(10, Some("verdict_mismatch"), None)
+            .unwrap();
+        assert_eq!(anomalies.len(), 1);
+        let detail = anomalies[0].detail.as_deref().expect("anomaly detail");
+        assert!(
+            detail.contains("verifier=denied"),
+            "detail names the verifier's side: {}",
+            detail
+        );
+        assert!(
+            detail.contains("keygate=granted"),
+            "detail names the keygate's side: {}",
+            detail
+        );
+    }
+
+    /// Agreement raises nothing, and the check works in both arrival orders
+    /// (a report can land before its consult).
+    #[test]
+    fn agreeing_verdicts_in_either_order_raise_nothing() {
+        let mut store = Store::open(":memory:").unwrap();
+        store
+            .ingest_tap_report(&report("door:7", "consult", Some("granted")))
+            .unwrap();
+        store
+            .ingest_tap_report(&report("door:7", "report", Some("granted")))
+            .unwrap();
+        assert!(store
+            .list_anomalies_filtered(10, Some("verdict_mismatch"), None)
+            .unwrap()
+            .is_empty());
+
+        // Out-of-order: report first, contradicting consult second.
+        store
+            .ingest_tap_report(&report("door:8", "report", Some("granted")))
+            .unwrap();
+        store
+            .ingest_tap_report(&report("door:8", "consult", Some("denied")))
+            .unwrap();
+        let anomalies = store
+            .list_anomalies_filtered(10, Some("verdict_mismatch"), None)
+            .unwrap();
+        assert_eq!(
+            anomalies.len(),
+            1,
+            "out-of-order disagreement is still caught"
+        );
+    }
+
+    /// An offline tap never consulted: the report stands alone, no anomaly.
+    #[test]
+    fn lone_report_is_stored_without_anomaly() {
+        let mut store = Store::open(":memory:").unwrap();
+        assert!(matches!(
+            store
+                .ingest_tap_report(&report("door:9", "report", Some("denied")))
+                .unwrap(),
+            IngestReportOutcome::Ingested
+        ));
+        assert!(store
+            .list_anomalies_filtered(10, Some("verdict_mismatch"), None)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// A colliding tap is stored as `<tap_id>#<counter>`, and its report
+    /// still carries the original id. The pairing must find the tap's own
+    /// consult (same device + uid + counter), not the unrelated older consult
+    /// that happens to own the bare tap_id — otherwise every tap in a
+    /// collision window would raise a false verdict_mismatch.
+    #[test]
+    fn collision_report_pairs_with_its_own_consult() {
+        let mut store = Store::open(":memory:").unwrap();
+        // The October tap that owns `door:28`.
+        store
+            .ingest_tap_report(&TapReportInput {
+                tap_id: "door:28",
+                device_id: "door",
+                uid: "04754f621e1890",
+                counter: 43,
+                decision: Some("granted"),
+                reason: Some("granted"),
+                time_uncertain: false,
+                dev_ts: None,
+                recv_ts: "2026-10-31T12:00:00Z",
+                key_version: Some(1),
+                kind: "consult",
+            })
+            .unwrap();
+        // Today's colliding consult, stored under `door:28#273`.
+        store
+            .ingest_tap_report(&TapReportInput {
+                tap_id: "door:28#273",
+                device_id: "door",
+                uid: "042c35ba851b90",
+                counter: 273,
+                decision: Some("denied"),
+                reason: Some("expired"),
+                time_uncertain: false,
+                dev_ts: None,
+                recv_ts: "2026-12-15T20:13:03Z",
+                key_version: Some(1),
+                kind: "consult",
+            })
+            .unwrap();
+        // The reader's report for today's tap, under the bare id.
+        store
+            .ingest_tap_report(&TapReportInput {
+                tap_id: "door:28",
+                device_id: "door",
+                uid: "042c35ba851b90",
+                counter: 273,
+                decision: Some("denied"),
+                reason: Some("expired"),
+                time_uncertain: false,
+                dev_ts: None,
+                recv_ts: "2026-12-15T20:13:04Z",
+                key_version: Some(1),
+                kind: "report",
+            })
+            .unwrap();
+
+        let anomalies = store
+            .list_anomalies_filtered(10, Some("verdict_mismatch"), None)
+            .unwrap();
+        assert!(
+            anomalies.is_empty(),
+            "the report pairs with its own consult, not the October one: {:?}",
+            anomalies.iter().map(|a| &a.detail).collect::<Vec<_>>()
+        );
+    }
+
+    fn report<'a>(tap_id: &'a str, kind: &'a str, decision: Option<&'a str>) -> TapReportInput<'a> {
+        TapReportInput {
+            tap_id,
+            device_id: "door",
+            uid: "04010203040506",
+            counter: 10,
+            decision,
+            reason: decision,
+            time_uncertain: false,
+            dev_ts: None,
+            recv_ts: "2026-12-15T12:00:00Z",
+            key_version: Some(1),
+            kind,
+        }
+    }
+
+    /// Tags enrolled before the policy existed: the schema migration must
+    /// retire all but the newest-enrolled active tag per member.
     #[test]
     fn migration_retires_preexisting_concurrently_active_tags() {
-        // Tags enrolled before the policy existed: the schema migration must
-        // retire all but the newest-enrolled active tag per member.
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE tags (

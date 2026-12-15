@@ -1369,11 +1369,18 @@ both paths agreed by different routes.
 
 Two things this does not fix:
 
-- A granted tap leaves no outcome row. Consult and report share a tap_id
-  (`<device>:<seq>`), and `ingest_tap_report` treats the report as a
-  duplicate of its own consult, so only the consult row exists (all time
-  as of 2026-12-15: 1002 granted consults, 27 denied consults, 11 report
-  rows, all denied). An opened door is visible only as a consult.
+- The door's actual outcome is recorded nowhere. The reader publishes its
+  final decision as a `report` after acting, but the report reuses the
+  consult's tap_id (`<device>:<seq>`), and `ingest_tap_report` treats any
+  repeated tap_id as a duplicate (deliberately, for QoS1 redelivery), so
+  the report is dropped. `tap_reports` therefore holds the verifier's
+  verdict only; nothing says whether the latch actually fired (as of
+  2026-12-15: 1003 consults granted, 28 denied, and 11 report rows — all
+  `cmac_fail` for non-DNA tags that never sent a consult). That mattered
+  on 2026-12-15: the consult row said `denied` while the latch was open,
+  and nothing in the database contradicted it. Storing the report, and
+  raising an anomaly when a report contradicts its consult, would have
+  surfaced that bug on day one.
 - A reader offline at consult time falls back to its cached entry. That
   entry still carries the *invented* expiry (`now + acl_expiry_days`), so
   a lapsed member can open the door until that cached date passes. Closing
@@ -1446,5 +1453,24 @@ unreachable. An authoritative reader (`offline_verify=1`) waits for the
 consult ack, which now denies, so the door is safe while the verifier is
 up; closing the offline path needs the CiviCRM end date driving
 `active_until` (below) and a re-emit of every tag after a projection change.
+
+#### 6.11 The admin "Audit Log" is not a tap log (found 2026-12-15)
+
+While walking a member through their denies it turned out the admin
+panel's "Audit Log (Recent 50)" (`FIG. 06 · SYSTEM TAP LOG`) holds no
+door taps at all. `record_tap`, the only writer of tap rows into
+`audit_log`, is called from the retired `/v1/auth` endpoint and the
+portal's web-tap path; the v2 consult/report handler writes `tap_reports`
+only. What the panel actually shows: presence flaps (`online`/`offline`,
+about twenty a day for the front door) and provisioning events
+(`provision_armed` / `job_done` / `job_failed`, logged with
+`granted`/`denied` decisions). A `granted job_done` row is a fob
+enrollment completing, not a door opening — which is easy to misread.
+
+Door tap decisions live in `tap_reports` ("Tap Reports" panel): as of
+2026-12-15, 1031 consult rows (1003 granted, 28 denied) and 11 report
+rows. The last true door-tap rows in `audit_log` are the v1-era
+`keygate1`/`keygate2` rows ending 2026-10-29, when the broker rule was
+still forwarding taps to `/v1/auth`.
 
 

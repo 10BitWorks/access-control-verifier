@@ -1316,4 +1316,52 @@ straight into a transfer stays unconfirmed until the transfer ends or
 aborts (`ota: RX timeout — aborting` after `RX_TIMEOUT_MS` idle). A single
 clean push does both within ~70 s of boot.
 
+#### 6.9 A consult ack carries no verdict (2026-12-15)
+
+The v2 consult ack hands the device roster state, not a decision: the
+reader derives grant/deny from `status` and `active_until` alone. Until
+0.6.1 the verifier answered every consult for a known tag with the tag
+row, so a member whose `members` row the sync had pruned came back as
+`status: "active"` + `active_until: null`. A reader scores "no expiry to
+check" as a grant (`FLAG_EXPIRY_ABSENT`), so it opened the door while
+`effective_access` had just denied the same tap as `expired_membership`.
+The verifier logged `denied/expired` while the latch opened; nothing in
+the ack said the door had been refused.
+
+Field case: tag `042c35ba851b90`, `member_key 7` (Connor, contact 6),
+every CiviCRM membership Expired or Cancelled, absent from `Current
+Members` since the sync pruned the row on 2026-12-02. The tag stayed
+`active` in `tags`, so the consult had a tag row to answer with.
+
+Fixed in 0.6.1:
+
+- `ack_entry_for()` returns a non-active entry for a denied consult, which
+  readers map to `FLAG_REVOKED` → `inactive`.
+- The roster projection marks a missing `members` row as revoked instead of
+  `FLAG_EXPIRY_ABSENT` (roster-event emit and full snapshot).
+- Reader firmware (`entry_denial()`, `c0f9a0a`) treats `FLAG_EXPIRY_ABSENT`
+  as `expired` in both the local and ack paths, which previously carried
+  separate copies of the policy. Time uncertainty still fails open on a
+  cached expiry date; it no longer excuses a missing membership row.
+
+Reading a tap after this change: the consult row in `tap_reports` shows the
+verifier's verdict (`denied` / `expired`), and the ring log on
+`access/<device>/log` shows the door's own decision. Expect
+`DENY (+N ms since tap): inactive` on 0.6.1 + pre-`c0f9a0a` firmware, and
+`DENY (+N ms since tap): expired` on `c0f9a0a`.
+
+Two things this does not fix:
+
+- A granted tap leaves no outcome row. Consult and report share a tap_id
+  (`<device>:<seq>`), and `ingest_tap_report` treats the report as a
+  duplicate of its own consult, so only the consult row exists (all time
+  as of 2026-12-15: 1002 granted consults, 27 denied consults, 11 report
+  rows, all denied). An opened door is visible only as a consult.
+- A reader offline at consult time falls back to its cached entry. That
+  entry still carries the *invented* expiry (`now + acl_expiry_days`), so
+  a lapsed member can open the door until that cached date passes. Closing
+  that requires driving `active_until` from the CiviCRM membership end
+  date (the verifier currently never reads it) and pruning the group on a
+  timer instead of only at Authentik login.
+
 

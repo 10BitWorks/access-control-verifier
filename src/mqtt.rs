@@ -954,21 +954,79 @@ fn process_v2_tap_or_report(
 
     let (entry, counter_floor) = match ingest_outcome {
         IngestReportOutcome::Duplicate(stored) => {
-            // Replay stored decision
-            let is_invalid = stored.reason.as_deref() == Some(reasons::CMAC_FAIL)
-                || stored.reason.as_deref() == Some(reasons::UNKNOWN_TAG)
-                || stored.reason.as_deref() == Some("bad_cmac");
-            if is_invalid {
-                (None, stored.counter as u64)
-            } else {
-                let denied = stored.decision.as_deref() == Some("denied");
+            // A repeated tap_id is normally a retry of the same tap (QoS1
+            // redelivery, outbox replay after a reboot) and replays the stored
+            // verdict. It is also how a reader whose WAL sequence restarted
+            // reuses an old tap_id: the reader derives `<device>:<seq>` from the
+            // highest record present at boot, so an emptied outbox restarts the
+            // numbering (2026-12-15: seq 23 collided with a tap from 2026-10-31
+            // and the verifier replayed that tap's `granted`, opening the door
+            // while the consult was never evaluated).
+            //
+            // Same uid and counter means a retry. Anything else is a collision
+            // and is evaluated on its own evidence.
+            let same_tap =
+                stored.uid.eq_ignore_ascii_case(uid_hex) && stored.counter == tap.counter as i64;
+
+            if !same_tap {
+                if let Err(e) = store_guard.record_anomaly(
+                    now_rfc3339,
+                    Some(device),
+                    Some(uid_hex),
+                    "tap_id_collision",
+                    Some(&format!(
+                        "tap_id={}; incoming uid={} counter={} != stored uid={} counter={}",
+                        tap.tap_id, uid_hex, tap.counter, stored.uid, stored.counter
+                    )),
+                ) {
+                    tracing::warn!(error = %e, device, tap_id = %tap.tap_id, "failed to record tap_id_collision anomaly");
+                }
+
+                // Keep the tap in the audit trail under an id the primary key
+                // accepts. The ack still echoes the original tap_id, which is
+                // what the device's outbox watermark keys off.
+                let collided_id = format!("{}#{}", tap.tap_id, tap.counter);
+                let collided = TapReportInput {
+                    tap_id: &collided_id,
+                    device_id: device,
+                    uid: uid_hex,
+                    counter: tap.counter as i64,
+                    decision: Some(decision_str),
+                    reason: Some(reason_str),
+                    time_uncertain: tap.time_uncertain.unwrap_or(false),
+                    dev_ts: tap.dev_ts.as_deref(),
+                    recv_ts: now_rfc3339,
+                    key_version: tap.key_version,
+                    kind: kind_str,
+                };
+                if let Err(e) = store_guard.ingest_tap_report(&collided) {
+                    tracing::warn!(error = %e, device, tap_id = %tap.tap_id, "failed to store collided tap");
+                }
+
                 let floor = store_guard
                     .tag_by_uid(uid_hex)
                     .ok()
                     .flatten()
                     .map(|t| t.last_counter as u64)
-                    .unwrap_or(stored.counter as u64);
+                    .unwrap_or(tap.counter);
                 (ack_entry_for(&store_guard, uid_hex, denied), floor)
+            } else {
+                // Replay stored decision
+                let is_invalid = stored.reason.as_deref() == Some(reasons::CMAC_FAIL)
+                    || stored.reason.as_deref() == Some(reasons::UNKNOWN_TAG)
+                    || stored.reason.as_deref() == Some("bad_cmac");
+                if is_invalid {
+                    (None, stored.counter as u64)
+                } else {
+                    let denied = stored.decision.as_deref() == Some("denied");
+                    let floor = store_guard
+                        .tag_by_uid(uid_hex)
+                        .ok()
+                        .flatten()
+                        .map(|t| t.last_counter as u64)
+                        .unwrap_or(stored.counter as u64);
+                    (ack_entry_for(&store_guard, uid_hex, denied), floor)
+                }
             }
         }
         IngestReportOutcome::Ingested => {
@@ -1364,5 +1422,151 @@ mod tests {
         let store = Store::open(":memory:").expect("open :memory: store");
         assert!(ack_entry_for(&store, "04010203040506", false).is_none());
         assert!(ack_entry_for(&store, "04010203040506", true).is_none());
+    }
+
+    /// A reader whose WAL sequence restarted reuses old tap_ids: `next_tap_seq`
+    /// is derived from the highest record present at boot, so an emptied outbox
+    /// starts again at 1. The verifier used to treat any repeat tap_id as a
+    /// retry and replay the stored verdict — on 2026-12-15 that replayed a
+    /// `granted` from 2026-10-31 for a tap it never evaluated, and the front
+    /// door opened. Same uid + counter is a retry; anything else is a
+    /// collision and must be judged on its own evidence.
+    #[test]
+    fn colliding_tap_id_is_evaluated_not_replayed() {
+        let mut store = Store::open(":memory:").expect("open :memory: store");
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+
+        // An old tap that already owns the id the reader is about to reuse.
+        store
+            .ingest_tap_report(&TapReportInput {
+                tap_id: "keygate-frontdoor:23",
+                device_id: "keygate-frontdoor",
+                uid: "04754f621e1890",
+                counter: 40,
+                decision: Some("granted"),
+                reason: Some("granted"),
+                time_uncertain: false,
+                dev_ts: None,
+                recv_ts: "2026-10-31T00:15:18Z",
+                key_version: Some(1),
+                kind: "consult",
+            })
+            .unwrap();
+
+        let tap = V2TapPayload {
+            tap_id: "keygate-frontdoor:23".to_string(),
+            uid: "04010203040506".to_string(),
+            counter: 259,
+            cmac: Some("0011223344556677".to_string()),
+            decision: None,
+            reason: None,
+            key_version: Some(1),
+            time_uncertain: Some(false),
+            dev_ts: None,
+        };
+
+        let store = Arc::new(Mutex::new(store));
+        let res = process_v2_tap_or_report(
+            &store,
+            "keygate-frontdoor",
+            V2Event::Tap,
+            &tap,
+            "04010203040506",
+            true,
+            "2026-12-15T19:06:00Z",
+        )
+        .expect("tap processed");
+
+        let entry = res.entry.expect("entry");
+        assert_ne!(
+            entry.status, "active",
+            "a collided tap_id must not replay the old grant"
+        );
+
+        let mut guard = store.lock().unwrap();
+        let stored: String = guard
+            .conn_mut()
+            .query_row(
+                "SELECT decision FROM tap_reports WHERE tap_id = 'keygate-frontdoor:23#259'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("collided tap stored under a derived id");
+        assert_eq!(stored, "denied");
+
+        let collisions: i64 = guard
+            .conn_mut()
+            .query_row(
+                "SELECT COUNT(*) FROM anomalies WHERE kind = 'tap_id_collision'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(collisions, 1);
+    }
+
+    /// A genuine retry (same uid and counter) still replays the stored verdict
+    /// and does not create a second row.
+    #[test]
+    fn repeated_tap_id_with_same_evidence_replays_stored_verdict() {
+        let mut store = Store::open(":memory:").expect("open :memory: store");
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+        store
+            .ingest_tap_report(&TapReportInput {
+                tap_id: "keygate-frontdoor:500",
+                device_id: "keygate-frontdoor",
+                uid: "04010203040506",
+                counter: 259,
+                decision: Some("granted"),
+                reason: Some("granted"),
+                time_uncertain: false,
+                dev_ts: None,
+                recv_ts: "2026-12-15T19:06:00Z",
+                key_version: Some(1),
+                kind: "consult",
+            })
+            .unwrap();
+
+        let tap = V2TapPayload {
+            tap_id: "keygate-frontdoor:500".to_string(),
+            uid: "04010203040506".to_string(),
+            counter: 259,
+            cmac: Some("0011223344556677".to_string()),
+            decision: None,
+            reason: None,
+            key_version: Some(1),
+            time_uncertain: Some(false),
+            dev_ts: None,
+        };
+
+        let store = Arc::new(Mutex::new(store));
+        let res = process_v2_tap_or_report(
+            &store,
+            "keygate-frontdoor",
+            V2Event::Tap,
+            &tap,
+            "04010203040506",
+            true,
+            "2026-12-15T19:06:01Z",
+        )
+        .expect("tap processed");
+
+        let entry = res.entry.expect("entry");
+        assert_eq!(entry.status, "active", "the retry replays its own verdict");
+
+        let mut guard = store.lock().unwrap();
+        let rows: i64 = guard
+            .conn_mut()
+            .query_row(
+                "SELECT COUNT(*) FROM tap_reports WHERE tap_id LIKE 'keygate-frontdoor:500%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1, "a retry does not add a row");
     }
 }

@@ -267,31 +267,35 @@ Register the verifier in Uptime Kuma to monitor the health endpoint: `GET /healt
 
 ### Doorbell card (`BELL`) — reader firmware ≥ 3c59215
 
-> **Status 2026-12-15 01:55 CST:** rolled out to the front door. Reader
-> `keygate-frontdoor` runs `4917430` (probation confirmed), its ACL has the
-> `publish bell` rule (23 rules; previous set saved at
-> `/root/acl-keygate-frontdoor-before-bell.json` on the broker), and a ring
-> published as that principal from the members VLAN was delivered to `bell`
-> (negative control on another device's `cmd` topic was dropped).
-> **Not yet exercised: a real BELL card** — no card was at the bench, so the
-> Classic sector scan and the 7-byte-UID auth fix await a physical tap.
+> **Status 2026-12-15 03:3x CST:** rolled out and working on the front door.
+> Reader `keygate-frontdoor` on `49220d8` (later: pattern-card build) rings
+> from a real NFC Tools BELL card — `bell keyword found in sector 1` then
+> `bell: rang (+53 ms since tap)`. Owner supplied the house rhythm:
+> `200,100,100,100,100,100,200,100,100,400,200,100,200`. The scan bug that
+> blocked the first taps (sector 1 never tried with the NDEF key, card not
+> re-activated after a failed auth) is fixed in `49220d8`; the reader was
+> moved to the authenticated broker port 1884 in `48988cf`.
 > Observed during the ring test: `esp_bell` came back on a new TCP session
 > right after the ring, i.e. it likely resets while driving its relay. If it
 > only plays the first ding, that is a BELL hardware/firmware issue, not the
 > reader's.
 
 There is no doorbell button outside. A plain card holding the text `BELL`
-rings the shop doorbell when tapped on the front-door reader. The reader
-publishes to `bell` itself (QoS 1, payload
-`200,250,100,150,100,150,200,500,200,300,250,350,400,500` = "shave and a
-haircut"); the bell (`10BitWorks/BELL`, client `esp_bell`, subscribes
-`bell` QoS 0) plays it. The verifier is not involved and the relay is never
-touched.
+(or a ring pattern of its own) rings the shop doorbell when tapped on the
+front-door reader. The reader publishes to `bell` itself (QoS 1); the bell
+(`10BitWorks/BELL`, client `esp_bell`, subscribes `bell` QoS 0) plays the
+CSV of milliseconds as ring, pause, ring, pause … The verifier is not
+involved and the relay is never touched.
 
 - **Make a card:** any default-key MIFARE Classic 1K/4K (or
-  Ultralight/NTAG21x). Write `BELL` as an NDEF text record (NFC Tools / NXP
-  TagWriter) or as plain text into a data block (MIFARE Classic Tool).
-  Case-insensitive whole word: `bell` works, `DOORBELL` does not.
+  Ultralight/NTAG21x). Write as an NDEF text record (NFC Tools / NXP
+  TagWriter) or plain text into a data block (MIFARE Classic Tool):
+  - `BELL` (any case) → house pattern
+    `200,100,100,100,100,100,200,100,100,400,200,100,200`;
+  - a pattern of your own: comma-separated ms, e.g. `400,200,100,150`.
+    1..=32 tokens, each 1..=5000 ms, total ≤ 20000 ms; even index rings,
+    odd pauses. Anything else (`DOORBELL`, `BEEP`, `0`, `200,,100`) does
+    not ring.
 - **Broker ACL:** the reader principal needs `publish` on `bell`. Existing
   readers do **not** have it (the 22-rule set); add it before or with the
   firmware. Built-in-database rules are replaced wholesale, so back the
@@ -313,7 +317,7 @@ touched.
 - **Test without a card:** publish the payload as any client allowed on
   `bell` (e.g. the `guest` principal) and listen for the bell:
   ```bash
-  mosquitto_pub -h 10.7.1.106 -p 1883 -t bell -m '200,250,100,150,100,150,200,500,200,300,250,350,400,500' -q 1
+  mosquitto_pub -h 10.7.1.106 -p 1883 -t bell -m '200,100,100,100,100,100,200,100,100,400,200,100,200' -q 1
   ```
 - **Device log:** `bell card uid=<hex> — ringing (...)`, then
   `bell: rang (+N ms since tap)`. A card that says BELL also writes the

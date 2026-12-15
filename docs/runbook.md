@@ -1381,7 +1381,7 @@ Two things this does not fix:
   date (the verifier currently never reads it) and pruning the group on a
   timer instead of only at Authentik login.
 
-#### 6.10 A reused tap_id replayed an old verdict (2026-12-15, 0.6.2)
+#### 6.10 A reused tap_id replayed an old verdict (2026-12-15, 0.6.2–0.6.3)
 
 The reader numbers taps from its outbox: `next_tap_seq` is the highest
 `tap_seq` present at boot plus one, and the tap_id is `<device>:<seq>`.
@@ -1399,7 +1399,7 @@ live tap — the consult was never evaluated, so the audit trail lost it
 entirely. (The live tap then denied at 13:48 on the new firmware, because
 the ack still carried no expiry.)
 
-Fixed in two halves, both needed:
+Fixed in three parts, all needed:
 
 - Verifier **0.6.2**: a repeat is a retry only when uid **and** counter
   match. Anything else is a collision — record a `tap_id_collision`
@@ -1413,9 +1413,30 @@ Fixed in two halves, both needed:
   Marks append into one sector and rotate to the other when it fills; a
   torn write costs one mark, and a dirty slot is skipped rather than
   written over (NOR is 1→0 only).
+- Verifier **0.6.3** + reader firmware **`ad77bbb`** (merge `17c6a63`):
+  the mark log can only keep the number monotonic *from now on*; it
+  cannot bring back history that is already gone. After the first OTA the
+  door issued `keygate-frontdoor:28` while the verifier still held ids up
+  to `:1110`, so every tap would have collided for the next ~1080 taps.
+  Every ack now carries `seq_floor`, the highest sequence recorded for
+  that device (omitted when it has no history), and the reader lifts its
+  counter past it and persists the lift as a mark. A floor below the
+  reader's current position is ignored.
 
-A collision is now harmless, but the reader still needs the OTA for ids to
-stop colliding in the first place.
+Confirmed on the front door after both were deployed (2026-12-15 14:35):
+
+```
+[v2] publishing hello (gen: 4920, outbox: 28)
+[v2] tap_seq floor adopted: next id 1111
+[wal] append tap_seq:1111
+```
+
+That tap was stored as `keygate-frontdoor:1111` with no `tap_id_collision`
+anomaly, and a grant on the same capture went to a current member. Before
+the floor, the first tap on the mark-log build had landed as
+`keygate-frontdoor:28#273` with a collision anomaly — evaluated and
+denied (`expired`), so the door stayed locked, but audited under a
+split id.
 
 Residual gap: the 0.6.1 projection change (missing `members` row → revoked)
 only reaches a device when that entry is **re-emitted**. Entries already

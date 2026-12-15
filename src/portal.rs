@@ -456,17 +456,27 @@ async fn fetch_discovery(
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "Failed to reach OIDC issuer");
-            Box::new((StatusCode::BAD_GATEWAY, "Failed to reach OIDC issuer").into_response())
+            Box::new(oidc_failure_page(
+                StatusCode::BAD_GATEWAY,
+                &format!("Failed to reach OIDC issuer at {discovery_url}: {e}"),
+            ))
         })?;
     if !res.status().is_success() {
         tracing::error!(status = %res.status(), "OIDC discovery failed");
-        return Err(Box::new(
-            (StatusCode::BAD_GATEWAY, "OIDC discovery HTTP failure").into_response(),
-        ));
+        return Err(Box::new(oidc_failure_page(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "OIDC discovery HTTP failure at {discovery_url}: {}",
+                res.status()
+            ),
+        )));
     }
     res.json().await.map_err(|e| {
         tracing::error!(error = %e, "Failed to parse OIDC discovery");
-        Box::new((StatusCode::BAD_GATEWAY, "OIDC discovery parse error").into_response())
+        Box::new(oidc_failure_page(
+            StatusCode::BAD_GATEWAY,
+            &format!("OIDC discovery parse error: {e}"),
+        ))
     })
 }
 
@@ -575,11 +585,10 @@ async fn verify_id_token(
 ) -> Result<IdTokenClaims, Box<Response>> {
     let header = jsonwebtoken::decode_header(id_token).map_err(|e| {
         tracing::warn!(error = %e, "ID token header decode failed");
-        (
+        Box::new(oidc_failure_page(
             StatusCode::UNAUTHORIZED,
-            format!("ID token header invalid: {e}"),
-        )
-            .into_response()
+            &format!("ID token header invalid: {e}"),
+        ))
     })?;
 
     let keys = match cached_jwks(jwks_uri) {
@@ -595,16 +604,18 @@ async fn verify_id_token(
         jwk = signing_jwk(&keys, kid).cloned();
     }
     let jwk = jwk.ok_or_else(|| {
-        (
+        Box::new(oidc_failure_page(
             StatusCode::UNAUTHORIZED,
             "ID token signing key not found in JWKS",
-        )
-            .into_response()
+        ))
     })?;
 
     let decoding_key = DecodingKey::from_jwk(&jwk).map_err(|e| {
         tracing::warn!(error = %e, "JWK to decoding key conversion failed");
-        (StatusCode::UNAUTHORIZED, "ID token signing key invalid").into_response()
+        Box::new(oidc_failure_page(
+            StatusCode::UNAUTHORIZED,
+            &format!("ID token signing key invalid: {e}"),
+        ))
     })?;
 
     let mut validation = Validation::new(Algorithm::RS256);
@@ -619,7 +630,10 @@ async fn verify_id_token(
     let token_data = jsonwebtoken::decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
         .map_err(|e| {
             tracing::warn!(error = %e, "ID token validation failed");
-            (StatusCode::UNAUTHORIZED, format!("ID token invalid: {e}")).into_response()
+            Box::new(oidc_failure_page(
+                StatusCode::UNAUTHORIZED,
+                &format!("ID token invalid: {e}"),
+            ))
         })?;
 
     Ok(token_data.claims)
@@ -828,6 +842,39 @@ fn auth_page(title: &str, body_html: &str, action: Option<(&str, &str)>) -> Resp
         )),
     )
         .into_response()
+}
+
+/// Friendly failure page for anything that goes wrong between the portal and
+/// Authentik. The technical detail stays visible (the runbook keys off some
+/// of these strings) with a plain-language line above it and a way back in —
+/// the member usually still holds the Authentik session, so "try again" is
+/// silent and instant.
+fn oidc_failure_page(status: StatusCode, detail: &str) -> Response {
+    let body = format!(
+        "<p>Signing in with Authentik did not complete. Door access is not affected.</p>\
+         <p>Detail: <code>{}</code></p>\
+         <p>If this keeps happening, tell an admin and include the detail line above.</p>",
+        html_escape(detail)
+    );
+    (
+        status,
+        auth_page(
+            "Sign-in failed",
+            &body,
+            Some(("Try signing in again", "/auth/login")),
+        ),
+    )
+        .into_response()
+}
+
+/// True when a token exchange failed because the authorization code is dead:
+/// single-use and already consumed (a reload or double-submitted callback),
+/// or expired (a slow hand-off from Authentik's redirect). The user still
+/// holds the Authentik session, so the right move is a fresh login, not a
+/// dead end.
+fn is_stale_authorization_code(e: &impl std::fmt::Display) -> bool {
+    let s = e.to_string().to_lowercase();
+    s.contains("invalid_grant") || s.contains("invalid grant") || s.contains("code does not exist")
 }
 
 fn not_configured_page() -> Response {
@@ -1270,7 +1317,7 @@ async fn auth_callback(
     // click starts with a clean slate. Only the "no flow cookie → login"
     // redirect keeps the counter, because that one can loop.
     let terminal = |status: StatusCode, msg: String| -> Response {
-        let mut resp = (status, msg).into_response();
+        let mut resp = oidc_failure_page(status, &msg);
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         append_cookie(
@@ -1340,6 +1387,25 @@ async fn auth_callback(
         Ok(res) => res,
         Err(e) => {
             tracing::warn!(error = %e, "OIDC code exchange failed");
+            // A dead authorization code is not a terminal failure: the member
+            // is still signed in to Authentik, so a fresh login completes
+            // silently. Bounded by the same attempts guard as the login loop,
+            // because a stuck callback URL could otherwise bounce forever.
+            if is_stale_authorization_code(&e) {
+                let attempts = login_attempts(&headers);
+                if attempts + 1 >= MAX_LOGIN_ATTEMPTS {
+                    return terminal(
+                        StatusCode::UNAUTHORIZED,
+                        "Sign-in kept restarting with an expired code (invalid_grant). \
+                         The callback page was probably reloaded or re-shared; open the \
+                         portal fresh and sign in again."
+                            .to_string(),
+                    );
+                }
+                let mut resp = restart_login("Sign-in code expired; starting a fresh sign-in…");
+                append_cookie(&mut resp, attempts_cookie(&cfg.session, attempts + 1));
+                return resp;
+            }
             return terminal(
                 StatusCode::UNAUTHORIZED,
                 format!("Token exchange failed: {e}"),

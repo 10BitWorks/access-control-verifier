@@ -127,7 +127,6 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         store: Arc::clone(&store_arc),
         master,
-        secret: env::var("EMQX_SHARED_SECRET").unwrap_or_default(),
         sink,
         jobs: jobs_for_admin,
     };

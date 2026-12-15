@@ -27,6 +27,8 @@ pub fn router(state: AppState) -> Router {
         .route("/jobs/{job_id}", delete(cancel_job))
         .route("/overrides", get(list_overrides).post(create_override))
         .route("/audit", get(list_audit))
+        .route("/presence", get(list_presence))
+        .route("/provisioning", get(list_provisioning))
         .route("/anomalies", get(list_anomalies))
         .route("/tap-reports", get(list_tap_reports))
         .route("/sync-state", get(sync_state))
@@ -348,6 +350,20 @@ async fn open_door(State(state): State<AppState>, Json(req): Json<OpenDoorReques
         .sink
         .publish_cmd(&req.device_id, true, "admin_override");
 
+    // The latch fires here without a tap, so nothing else records this
+    // access event. Write it down like any other open.
+    {
+        let mut store = state.store.lock().expect("store lock poisoned");
+        let _ = store.audit_event(
+            &chrono::Utc::now().to_rfc3339(),
+            Some(&req.device_id),
+            None,
+            None,
+            "granted",
+            "admin_override",
+        );
+    }
+
     (
         StatusCode::OK,
         Json(json!({
@@ -613,6 +629,42 @@ async fn list_audit(State(state): State<AppState>, Query(query): Query<AuditQuer
         query.decision.as_deref(),
     ) {
         Ok(audit) => (StatusCode::OK, Json(audit)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceEventQuery {
+    limit: Option<u32>,
+    device: Option<String>,
+}
+
+async fn list_presence(
+    State(state): State<AppState>,
+    Query(query): Query<DeviceEventQuery>,
+) -> Response {
+    let store = state.store.lock().expect("store lock poisoned");
+    match store.list_presence_events(query.limit.unwrap_or(100), query.device.as_deref()) {
+        Ok(events) => (StatusCode::OK, Json(events)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_provisioning(
+    State(state): State<AppState>,
+    Query(query): Query<DeviceEventQuery>,
+) -> Response {
+    let store = state.store.lock().expect("store lock poisoned");
+    match store.list_provisioning_events(query.limit.unwrap_or(100), query.device.as_deref()) {
+        Ok(events) => (StatusCode::OK, Json(events)).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),

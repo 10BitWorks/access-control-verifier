@@ -1,0 +1,37 @@
+# cargo-audit configuration. CI runs plain `cargo audit`, which reads this
+# file from the repository root. Every ignore carries a reason and an expiry
+# date - a stale ignore is worse than a red build, so expired entries must be
+# re-reviewed, not silently extended.
+
+[advisories]
+version = 2
+ignore = [
+    # chrono flagged unmaintained (RUSTSEC-2026-0543): no vulnerability; we
+    # use it for UTC timestamps and durations only. Migrating to a maintained
+    # date crate is a codebase-wide refactor tracked as tech debt.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no vulnerability, migration is tracked tech debt", expiration = "2027-03-31" },
+    # Stack overflow in Url::origin() on nested blob: URLs. The verifier never
+    # parses blob: URLs - every URL it handles comes from its own
+    # configuration. The fix requires a semver-incompatible url bump.
+    { id = "RUSTSEC-2026-0592", reason = "blob: URL path unused; URLs come only from our own config", expiration = "2027-03-31" },
+    # Timing variability in constant-time operations (crypto-bigint 0.5, held
+    # by elliptic-curve 0.13 via jsonwebtoken's ECDSA). The verifier only
+    # VERIFIES Authentik's JWTs; verification does not branch on secrets, so
+    # there is no timing side channel to exploit.
+    { id = "RUSTSEC-2026-0387", reason = "verification-only ECDSA paths; no secret-dependent branches", expiration = "2027-03-31" },
+    # Ed25519 AVX-512 arithmetic bug (curve25519-dalek 4.1, held by
+    # ed25519-dalek 2.2 via jsonwebtoken). JWT validation is configured for
+    # RS256 only, so the Ed25519 path is never exercised.
+    { id = "RUSTSEC-2026-0620", reason = "Ed25519 AVX-512 path unused; JWT validation is RS256", expiration = "2027-03-31" },
+    # The following were carried over from the pre-audit.toml CI command
+    # line (rustls-webpki issues inherited by rumqttc 0.24.0 and older
+    # transitive advisories). Re-verify each against the lockfile when the
+    # expiry lapses.
+    { id = "RUSTSEC-2024-0384", reason = "carried from ci.yml: transitive via rumqttc 0.24.0", expiration = "2027-03-31" },
+    { id = "RUSTSEC-2023-0052", reason = "carried from ci.yml: transitive via rumqttc 0.24.0", expiration = "2027-03-31" },
+    { id = "RUSTSEC-2026-0049", reason = "carried from ci.yml: transitive via rumqttc 0.24.0", expiration = "2027-03-31" },
+    { id = "RUSTSEC-2026-0098", reason = "carried from ci.yml: transitive via rumqttc 0.24.0", expiration = "2027-03-31" },
+    { id = "RUSTSEC-2026-0099", reason = "carried from ci.yml: transitive via rumqttc 0.24.0", expiration = "2027-03-31" },
+    { id = "RUSTSEC-2026-0104", reason = "carried from ci.yml: transitive via rumqttc 0.24.0", expiration = "2027-03-31" },
+    { id = "RUSTSEC-2025-0134", reason = "carried from ci.yml: transitive via rumqttc 0.24.0", expiration = "2027-03-31" },
+]

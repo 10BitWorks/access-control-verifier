@@ -373,12 +373,15 @@ impl Store {
         // tag reads as `expired_membership`, which is the right answer for
         // a deleted user).
         migration.mapped_users = username_to_pk.len();
-        migration.unmapped_members = tx.query_row(
-            "SELECT COUNT(*) FROM members
-             WHERE source = 'authentik' AND (username IS NULL OR username = '')",
-            [],
-            |row| row.get(0),
-        )?;
+        migration.unmapped_members = {
+            let n: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM members
+                 WHERE source = 'authentik' AND (username IS NULL OR username = '')",
+                [],
+                |row| row.get(0),
+            )?;
+            n.max(0) as usize
+        };
 
         tx.execute(
             "INSERT INTO config (key, value) VALUES ('member_key_scheme', ?1)

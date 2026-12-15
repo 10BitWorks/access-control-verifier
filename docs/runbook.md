@@ -123,6 +123,7 @@ only automates these exact steps.
       | -------------- | ------------------------ | -------------- |
       | Publish        | `access/<id>/auth`       | all            |
       | Publish        | `access/<id>/presence`   | all            |
+      | Publish        | `bell`                   | all            |
       | Subscribe      | `access/<id>/cmd`        | all            |
       | Subscribe      | `access/<id>/acl`        | all            |
       | Publish        | `writer/<id>/job`        | writer, both   |
@@ -263,6 +264,52 @@ cp data/backup-YYYYMMDD.db data/access.db
 ## Monitoring
 
 Register the verifier in Uptime Kuma to monitor the health endpoint: `GET /healthz`.
+
+### Doorbell card (`BELL`) — reader firmware ≥ 3c59215
+
+There is no doorbell button outside. A plain card holding the text `BELL`
+rings the shop doorbell when tapped on the front-door reader. The reader
+publishes to `bell` itself (QoS 1, payload
+`200,250,100,150,100,150,200,500,200,300,250,350,400,500` = "shave and a
+haircut"); the bell (`10BitWorks/BELL`, client `esp_bell`, subscribes
+`bell` QoS 0) plays it. The verifier is not involved and the relay is never
+touched.
+
+- **Make a card:** any default-key MIFARE Classic 1K/4K (or
+  Ultralight/NTAG21x). Write `BELL` as an NDEF text record (NFC Tools / NXP
+  TagWriter) or as plain text into a data block (MIFARE Classic Tool).
+  Case-insensitive whole word: `bell` works, `DOORBELL` does not.
+- **Broker ACL:** the reader principal needs `publish` on `bell`. Existing
+  readers do **not** have it (the 22-rule set); add it before or with the
+  firmware. Built-in-database rules are replaced wholesale, so back the
+  current set up and PUT the whole array plus the new rule (envelope:
+  `{"username": "<id>", "rules": [...]}`; each rule is
+  `{"permission":"allow","action":"publish","topic":"bell","qos":[0,1,2],"retain":"all"}`):
+  ```bash
+  # on 10.7.1.106; key:secret = EMQX_API_KEY:EMQX_API_SECRET from /root/keygate-emqx-ops.env
+  U=http://127.0.0.1/api/v5/authorization/sources/built_in_database/rules/users/keygate-frontdoor
+  curl -s -u "$EMQX_API_KEY:$EMQX_API_SECRET" "$U" -o /root/acl-keygate-frontdoor-before-bell.json
+  # …append the bell rule to .rules in that file, then:
+  curl -s -X PUT -u "$EMQX_API_KEY:$EMQX_API_SECRET" -H 'Content-Type: application/json' -d @/root/acl-new.json "$U"
+  ```
+  The authz cache is 1 minute — wait that long before testing. With
+  `deny_action: ignore` a missing rule is a **silent** drop (the device log
+  still says `bell: rang`), so if the bell is quiet, check the ACL first.
+- **Onboard new readers** with `emqx-device`: the `bell` publish rule is
+  part of every role's template since this change.
+- **Test without a card:** publish the payload as any client allowed on
+  `bell` (e.g. the `guest` principal) and listen for the bell:
+  ```bash
+  mosquitto_pub -h 10.7.1.106 -p 1883 -t bell -m '200,250,100,150,100,150,200,500,200,300,250,350,400,500' -q 1
+  ```
+- **Device log:** `bell card uid=<hex> — ringing (...)`, then
+  `bell: rang (+N ms since tap)`. A card that says BELL also writes the
+  usual non-DNA tap record. One ring per 5 s per reader; a request older
+  than 3 s is dropped (`bell: ring request N ms old — dropped`).
+- **Card specifics:** MIFARE Classic is read with the default keys
+  (transport, NDEF, MAD; A then B), all sectors, ≤ 1.5 s. 7-byte-UID
+  Classic cards authenticate with the **last four** UID bytes (NXP AN10927
+  §3.2.5) — the firmware fixed this in the same change.
 
 ## Self-service portal
 
@@ -841,6 +888,22 @@ v1 endpoints and configuration in the following strict order:
 ### 6. S2: Enable Broker Authentication and Per-Principal Authorization (Single-Listener Guest Policy)
 
 Stage S2 transitions the keygate EMQX broker (`10.7.1.106`) from open access to an authenticated single-listener architecture on port 1883, backed by a public `guest` principal for transparent inspection and ringing the bell.
+
+> **SECURITY — state check 2026-12-14 (read-only audit; the S2 state described below is NOT what is running):**
+>
+> - **Authentication is OFF.** `password_based:built_in_database` has `enable: false`. EMQX audit log: switched off **2026-11-24 21:55 CST** via API key `temp_hermes_setup`, at the same time as the file-ACL deny list ("members may subscribe, not publish", source of truth for that decision: the comment block in the file source rules).
+> - **Per-principal ACLs are therefore self-asserted.** Authorization matches on the `username` field of CONNECT, which nobody verifies. Verified from the members VLAN with a stdlib MQTT 3.1.1 probe (subscribe only, no publishes):
+>
+>   | Client | `CONNECT` | `SUBSCRIBE writer/keygate-frontdoor/job` |
+>   | :--- | :--- | :--- |
+>   | anonymous | accepted | refused (file deny) |
+>   | claims `nobody` | accepted | refused (no DB rules → file deny) |
+>   | claims `keygate-frontdoor`, **no password** | accepted | **granted** |
+>
+>   The same rule set governs publish, so by the same mechanism a client that claims `verifier` can publish `access/<id>/cmd` (door open), `keygate/v2/<id>/sync` (roster injection) and `keygate/v2/<id>/commission`; one that claims `keygate-ops` can publish `access/<id>/ota/{meta,data,end}` (reader firmware replacement). **Anyone who can reach `10.7.1.106:1883` — which the member Wi-Fi can, by design — has door-opening and reader-reflash capability.** The file deny list does not help against a claimed username (database rules are consulted first).
+> - Anonymous clients can additionally publish anything not in the file deny list, including all of `keygate/v2/#` (the deny list covers `access/+/{auth,cmd,acl,presence,log,ota/#}` and `writer/+/*` only). `esp_bell` relies on this anonymous access.
+> - Probing note: EMQX's default file rule `{allow, {ipaddr, "127.0.0.1"}, all, [...]}` allows a client on the broker host everything — never test ACLs from loopback.
+> - **Fix (owner decision):** re-enable the authenticator. That disconnects `esp_bell` until the BELL firmware connects with credentials (a `bell` user with `subscribe bell` already exists in the built-in database; `10BitWorks/BELL` currently calls `client.connect(HOSTNAME)` without any). Then rotate the device/ops passwords, and add `keygate/v2/#` publish to the file deny list as defense in depth.
 
 **Policy & Architecture**:
 - **Single Listener (:1883)**:

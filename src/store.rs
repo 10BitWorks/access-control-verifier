@@ -2,8 +2,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 use crate::sync_projection::{
-    RosterEntry, FLAG_EXPIRY_ABSENT, FLAG_OVERRIDDEN_ALLOW, FLAG_OVERRIDDEN_BAN, FLAG_REVOKED,
-    ROSTER_ENTRY_SIZE,
+    RosterEntry, FLAG_OVERRIDDEN_ALLOW, FLAG_OVERRIDDEN_BAN, FLAG_REVOKED, ROSTER_ENTRY_SIZE,
 };
 
 fn parse_uid_7(uid_str: &str) -> [u8; 7] {
@@ -87,13 +86,18 @@ pub(crate) fn record_roster_event_for_tag_in_tx(
         }
     }
 
+    // No `members` row (sync pruned it — the person left the membership group),
+    // or an `active_until` we cannot parse, means the membership is not
+    // established. This used to set FLAG_EXPIRY_ABSENT, which a reader scores as
+    // "there is no expiry to check" and therefore grants — the same fail-open as
+    // the consult ack. Absence of a membership row is a lapse, not an exemption.
     let expiry_epoch = match active_until
         .as_deref()
         .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
     {
         Some(dt) => dt.timestamp().max(0) as u32,
         None => {
-            flags |= FLAG_EXPIRY_ABSENT;
+            flags |= FLAG_REVOKED;
             0
         }
     };
@@ -1855,13 +1859,17 @@ impl Store {
                 }
             }
 
+            // Missing `members` row or unparseable `active_until`: the membership
+            // is not established. Revoke rather than FLAG_EXPIRY_ABSENT (which a
+            // reader scores as "no expiry to check" and grants). Same fail-open as
+            // the consult ack.
             let expiry_epoch = match active_until
                 .as_deref()
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
             {
                 Some(dt) => dt.timestamp().max(0) as u32,
                 None => {
-                    flags |= FLAG_EXPIRY_ABSENT;
+                    flags |= FLAG_REVOKED;
                     0
                 }
             };
@@ -2291,5 +2299,91 @@ mod tests {
         assert_eq!(status("uid-oldest"), "revoked");
         assert_eq!(status("uid-middle"), "revoked");
         assert_eq!(status("uid-other"), "active", "other members untouched");
+    }
+
+    fn insert_member(store: &Store, member_key: &str, active_until: &str) {
+        store
+            .conn
+            .execute(
+                "INSERT INTO members (member_key, username, display_name, active_until, source)
+                 VALUES (?1, ?2, ?3, ?4, 'authentik')",
+                params![member_key, member_key, member_key, active_until],
+            )
+            .unwrap();
+    }
+
+    /// The sync prunes a `members` row when its holder leaves the Authentik
+    /// membership group, and their tag stays enrolled. The roster projection
+    /// used to mark that entry `FLAG_EXPIRY_ABSENT`, which a reader scores as
+    /// "no expiry to check" and grants — so a lapsed member kept opening the
+    /// door. Absence of a membership row means the membership lapsed.
+    #[test]
+    fn roster_snapshot_revokes_tag_whose_member_row_is_gone() {
+        let mut store = open_mem();
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+        assert!(store.get_member("7").unwrap().is_none());
+
+        let (_, entries) = store.build_full_snapshot().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].flags & FLAG_REVOKED,
+            FLAG_REVOKED,
+            "a tag whose member row is gone must project as revoked"
+        );
+        assert_eq!(
+            entries[0].flags & crate::sync_projection::FLAG_EXPIRY_ABSENT,
+            0,
+            "absent expiry used to grant on the device; it must not be set"
+        );
+    }
+
+    #[test]
+    fn roster_snapshot_keeps_live_membership_active() {
+        let mut store = open_mem();
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+        insert_member(&store, "7", "2027-01-19T10:10:58Z");
+
+        let (_, entries) = store.build_full_snapshot().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].flags & FLAG_REVOKED, 0);
+        assert_eq!(
+            entries[0].flags & crate::sync_projection::FLAG_EXPIRY_ABSENT,
+            0
+        );
+        assert!(
+            entries[0].expiry_epoch > 0,
+            "real expiry travels to the door"
+        );
+    }
+
+    #[test]
+    fn roster_event_for_pruned_member_records_revoked_entry() {
+        let mut store = open_mem();
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+
+        let tx = store.conn.transaction().unwrap();
+        record_roster_event_for_tag_in_tx(&tx, "04010203040506", "2026-12-15T00:00:01Z").unwrap();
+        tx.commit().unwrap();
+
+        let blob: String = store
+            .conn
+            .query_row(
+                "SELECT entry_blob FROM roster_events ORDER BY roster_gen DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bytes = hex::decode(blob).unwrap();
+        let mut buf = [0u8; ROSTER_ENTRY_SIZE];
+        buf.copy_from_slice(&bytes);
+        let entry = RosterEntry::decode(&buf);
+        assert_eq!(entry.flags & FLAG_REVOKED, FLAG_REVOKED);
+        assert_eq!(entry.flags & crate::sync_projection::FLAG_EXPIRY_ABSENT, 0);
     }
 }

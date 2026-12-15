@@ -813,6 +813,45 @@ struct TapProcessResult {
     counter_floor: u64,
 }
 
+/// Build the roster entry a consult ack hands back to a device.
+///
+/// The ack carries roster state, not a verdict: a reader derives grant/deny
+/// from `status` and `active_until` alone (`keygate-esp-access-devices`
+/// `node.rs` ack branch, `tap_decision.rs`). A tag whose `members` row is gone
+/// therefore reached the door as `status: "active"` + `active_until: null`,
+/// which the reader reads as "no expiry to check" and grants — while
+/// `effective_access` had just denied the same tap as `expired_membership`.
+/// Nothing in the ack said the door had been refused, so the latch opened and
+/// only the verifier's own log disagreed (2026-12-15: tag 042c35ba851b90,
+/// member_key 7, pruned from `Current Members`, opening the front door).
+///
+/// A denied consult must not hand back an entry that reads as granting: mark it
+/// non-active, which the reader maps to `FLAG_REVOKED` and denies as `inactive`.
+/// Ack entries are never written into the reader's roster cache (the ack handler
+/// only correlates, anchors time, and advances the outbox watermark), so this
+/// does not corrupt cached state.
+fn ack_entry_for(store: &Store, uid_hex: &str, denied: bool) -> Option<V2AckEntry> {
+    let tag_row = store.tag_by_uid(uid_hex).ok().flatten()?;
+    let active_until = store
+        .get_member(&tag_row.member_key)
+        .ok()
+        .flatten()
+        .map(|m| m.active_until);
+    let status = if denied {
+        "expired".to_string()
+    } else {
+        tag_row.status
+    };
+    Some(V2AckEntry {
+        uid: tag_row.uid,
+        status,
+        active_until,
+        key_version: tag_row.key_version,
+        entry_gen: tag_row.entry_gen,
+        global_counter: tag_row.last_counter,
+    })
+}
+
 fn process_v2_tap_or_report(
     store: &Arc<Mutex<Store>>,
     device: &str,
@@ -911,6 +950,8 @@ fn process_v2_tap_or_report(
         Err(_) => return None,
     };
 
+    let denied = decision_str == "denied";
+
     let (entry, counter_floor) = match ingest_outcome {
         IngestReportOutcome::Duplicate(stored) => {
             // Replay stored decision
@@ -920,27 +961,14 @@ fn process_v2_tap_or_report(
             if is_invalid {
                 (None, stored.counter as u64)
             } else {
-                let tag_row = store_guard.tag_by_uid(uid_hex).ok().flatten();
-                let active_until = tag_row.as_ref().and_then(|t| {
-                    store_guard
-                        .get_member(&t.member_key)
-                        .ok()
-                        .flatten()
-                        .map(|m| m.active_until)
-                });
-                let floor = tag_row
-                    .as_ref()
+                let denied = stored.decision.as_deref() == Some("denied");
+                let floor = store_guard
+                    .tag_by_uid(uid_hex)
+                    .ok()
+                    .flatten()
                     .map(|t| t.last_counter as u64)
                     .unwrap_or(stored.counter as u64);
-                let entry = tag_row.map(|t| V2AckEntry {
-                    uid: t.uid,
-                    status: t.status,
-                    active_until,
-                    key_version: t.key_version,
-                    entry_gen: t.entry_gen,
-                    global_counter: t.last_counter,
-                });
-                (entry, floor)
+                (ack_entry_for(&store_guard, uid_hex, denied), floor)
             }
         }
         IngestReportOutcome::Ingested => {
@@ -953,27 +981,13 @@ fn process_v2_tap_or_report(
                     .unwrap_or(tap.counter);
                 (None, floor)
             } else {
-                let tag_row = store_guard.tag_by_uid(uid_hex).ok().flatten();
-                let active_until = tag_row.as_ref().and_then(|t| {
-                    store_guard
-                        .get_member(&t.member_key)
-                        .ok()
-                        .flatten()
-                        .map(|m| m.active_until)
-                });
-                let floor = tag_row
-                    .as_ref()
+                let floor = store_guard
+                    .tag_by_uid(uid_hex)
+                    .ok()
+                    .flatten()
                     .map(|t| t.last_counter as u64)
                     .unwrap_or(tap.counter);
-                let entry = tag_row.map(|t| V2AckEntry {
-                    uid: t.uid,
-                    status: t.status,
-                    active_until,
-                    key_version: t.key_version,
-                    entry_gen: t.entry_gen,
-                    global_counter: t.last_counter,
-                });
-                (entry, floor)
+                (ack_entry_for(&store_guard, uid_hex, denied), floor)
             }
         }
     };
@@ -1314,5 +1328,41 @@ mod tests {
             map_store_reason_to_v2("other_reason"),
             reasons::POLICY_DENIED
         );
+    }
+
+    /// The ack carries roster state, not a verdict, so the only thing that can
+    /// stop a device from opening the door is the entry not reading as
+    /// grantable. `effective_access` denies a tag whose `members` row is gone
+    /// (`expired_membership`), and the ack used to answer `status: "active"` +
+    /// `active_until: null` anyway — which the reader scores as "no expiry to
+    /// check" and grants. Front door, 2026-12-15, tag 042c35ba851b90.
+    #[test]
+    fn denied_consult_ack_never_reads_as_granting() {
+        let mut store = Store::open(":memory:").expect("open :memory: store");
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+
+        // Granting case: the tag is active, the member row is pruned, so the
+        // expiry is unknown. This entry shape is what the reader granted on.
+        let granting = ack_entry_for(&store, "04010203040506", false).expect("entry");
+        assert_eq!(granting.status, "active");
+        assert_eq!(granting.active_until, None);
+
+        // Denied case must not hand the door that entry.
+        let denied = ack_entry_for(&store, "04010203040506", true).expect("entry");
+        assert_ne!(
+            denied.status, "active",
+            "a denied consult must not ack an active tag"
+        );
+        assert_eq!(denied.uid, "04010203040506");
+        assert_eq!(denied.entry_gen, granting.entry_gen);
+    }
+
+    #[test]
+    fn ack_entry_for_unknown_tag_is_none() {
+        let store = Store::open(":memory:").expect("open :memory: store");
+        assert!(ack_entry_for(&store, "04010203040506", false).is_none());
+        assert!(ack_entry_for(&store, "04010203040506", true).is_none());
     }
 }

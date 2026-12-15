@@ -8,7 +8,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const REQUEST_TIMEOUT_SECS: u64 = 10;
+/// Budget for one Authentik page fetch. The roster page is ~100 KB and this
+/// service sits behind the shop's residential egress, where the VPS-to-shop
+/// path drops to 10-25 KB/s for hours at a stretch (every hourly cycle over
+/// 9 s on 2026-12-02, four timeouts on 2026-12-03). The budget covers the whole
+/// exchange, so it must tolerate a slow transfer; a dead Authentik is still
+/// caught quickly by the connect timeout below.
+const REQUEST_TIMEOUT_SECS: u64 = 60;
+const CONNECT_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_ACL_EXPIRY_DAYS: i64 = 35;
 const MAX_PAGES: usize = 1000;
 const DETAIL_MAX_CHARS: usize = 200;
@@ -28,10 +35,7 @@ impl SyncConfig {
             std::env::var("AUTHENTIK_TOKEN").context("AUTHENTIK_TOKEN must be set")?;
         let authentik_group =
             std::env::var("AUTHENTIK_GROUP").unwrap_or_else(|_| "status_current".to_string());
-        let sync_interval_minutes = std::env::var("SYNC_INTERVAL_MINUTES")
-            .unwrap_or_else(|_| "60".to_string())
-            .parse::<u64>()
-            .context("SYNC_INTERVAL_MINUTES must be a number")?;
+        let sync_interval_minutes = sync_interval_minutes_from_env()?;
         Ok(Self {
             authentik_url,
             authentik_token,
@@ -127,7 +131,9 @@ pub async fn run_sync_cycle(store: Arc<Mutex<Store>>, config: &SyncConfig) -> Re
     let users = match fetch_group_users(config).await {
         Ok(users) => users,
         Err(err) => {
-            tracing::warn!(error = %err, "authentik sync fetch failed");
+            // `{err:#}` prints the whole context chain; the outermost context
+            // alone ("Authentik request failed") hides timeout-vs-refused-vs-5xx.
+            tracing::warn!(error = format!("{err:#}"), "authentik sync fetch failed");
             record_failure(store, &err).await;
             return Err(err);
         }
@@ -135,7 +141,7 @@ pub async fn run_sync_cycle(store: Arc<Mutex<Store>>, config: &SyncConfig) -> Re
     match apply_users(store.clone(), users).await {
         Ok(stats) => Ok(stats),
         Err(err) => {
-            tracing::warn!(error = %err, "authentik sync apply failed");
+            tracing::warn!(error = format!("{err:#}"), "authentik sync apply failed");
             record_failure(store, &err).await;
             Err(err)
         }
@@ -145,8 +151,23 @@ pub async fn run_sync_cycle(store: Arc<Mutex<Store>>, config: &SyncConfig) -> Re
 fn http_client() -> Result<Client> {
     Client::builder()
         .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
         .build()
         .context("Failed to build HTTP client")
+}
+
+/// `SYNC_INTERVAL_MINUTES` from the environment, or the default when it is
+/// unset or malformed. For callers that only need the cadence (the roster
+/// health endpoint) and must not fail on a bad value.
+pub fn sync_interval_minutes() -> u64 {
+    sync_interval_minutes_from_env().unwrap_or(60)
+}
+
+fn sync_interval_minutes_from_env() -> Result<u64> {
+    std::env::var("SYNC_INTERVAL_MINUTES")
+        .unwrap_or_else(|_| "60".to_string())
+        .parse::<u64>()
+        .context("SYNC_INTERVAL_MINUTES must be a number")
 }
 
 /// Members of the configured Authentik group, every page.
@@ -456,7 +477,7 @@ pub fn spawn_worker(store: Arc<Mutex<Store>>, config: SyncConfig) {
         loop {
             interval.tick().await;
             if let Err(err) = run_sync_cycle(store.clone(), &config).await {
-                tracing::warn!(error = %err, "authentik sync cycle failed");
+                tracing::warn!(error = format!("{err:#}"), "authentik sync cycle failed");
             }
         }
     });

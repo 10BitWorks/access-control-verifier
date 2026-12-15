@@ -479,6 +479,15 @@ pub struct V2AckPayload {
     pub entry: Option<V2AckEntry>,
     pub counter_floor: u64,
     pub time_s: u32,
+    /// Highest tap sequence this verifier has ever recorded for the device.
+    ///
+    /// A reader whose WAL numbering restarted (compaction, partition reset)
+    /// reuses ids that are still in the verifier's history, so every tap
+    /// collides until its sequence passes the old range. Sending the floor lets
+    /// the reader jump past it and stop colliding. Old firmware ignores the
+    /// field; the verifier omits it when the device has no history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_floor: Option<u64>,
 }
 
 pub fn map_store_reason_to_v2(reason: &str) -> &'static str {
@@ -811,6 +820,9 @@ async fn handle_v2_hello(
 struct TapProcessResult {
     entry: Option<V2AckEntry>,
     counter_floor: u64,
+    /// Highest sequence the verifier has recorded for this device (see
+    /// [`V2AckPayload::seq_floor`]).
+    seq_floor: Option<u64>,
 }
 
 /// Build the roster entry a consult ack hands back to a device.
@@ -942,6 +954,7 @@ fn process_v2_tap_or_report(
         return Some(TapProcessResult {
             entry: None,
             counter_floor: 0,
+            seq_floor: store_guard.max_tap_seq_seen(device).ok(),
         });
     }
 
@@ -1053,6 +1066,7 @@ fn process_v2_tap_or_report(
     Some(TapProcessResult {
         entry,
         counter_floor,
+        seq_floor: store_guard.max_tap_seq_seen(device).ok(),
     })
 }
 
@@ -1109,6 +1123,7 @@ async fn handle_v2_tap_or_report(
         entry: result.entry,
         counter_floor: result.counter_floor,
         time_s: now_epoch_s,
+        seq_floor: result.seq_floor,
     };
 
     let ack_json = match serde_json::to_string(&ack_payload) {
@@ -1289,6 +1304,7 @@ mod tests {
             entry: None,
             counter_floor: 123,
             time_s: 1700000000,
+            seq_floor: None,
         };
         let s = serde_json::to_string(&ack).unwrap();
         let v: Value = serde_json::from_str(&s).unwrap();
@@ -1296,6 +1312,10 @@ mod tests {
         assert!(v["entry"].is_null());
         assert_eq!(v["counter_floor"], 123);
         assert_eq!(v["time_s"], 1700000000);
+        assert!(
+            v.get("seq_floor").is_none(),
+            "omitted when the device has no history; old firmware must not see a new field"
+        );
 
         let parsed: V2AckPayload = serde_json::from_str(&s).unwrap();
         assert_eq!(parsed.entry, None);
@@ -1315,6 +1335,7 @@ mod tests {
             }),
             counter_floor: 250,
             time_s: 1700000001,
+            seq_floor: Some(1110),
         };
         let s = serde_json::to_string(&ack).unwrap();
         let v: Value = serde_json::from_str(&s).unwrap();
@@ -1327,6 +1348,7 @@ mod tests {
         assert_eq!(v["entry"]["global_counter"], 250);
         assert_eq!(v["counter_floor"], 250);
         assert_eq!(v["time_s"], 1700000001);
+        assert_eq!(v["seq_floor"], 1110);
     }
 
     #[test]
@@ -1422,6 +1444,49 @@ mod tests {
         let store = Store::open(":memory:").expect("open :memory: store");
         assert!(ack_entry_for(&store, "04010203040506", false).is_none());
         assert!(ack_entry_for(&store, "04010203040506", true).is_none());
+    }
+
+    /// The floor is the highest sequence the verifier holds for the device, so
+    /// a reader that restarted its WAL numbering can jump past ids already in
+    /// the history. Collision rows are stored as `<tap_id>#<counter>`; the
+    /// sequence still parses out of them.
+    #[test]
+    fn seq_floor_is_the_highest_sequence_for_that_device() {
+        let mut store = Store::open(":memory:").expect("open :memory: store");
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+
+        for (tap_id, counter) in [
+            ("keygate-frontdoor:1110", 257),
+            ("keygate-frontdoor:28#273", 273),
+            ("other-door:9999", 5),
+        ] {
+            let device = tap_id.split(':').next().unwrap();
+            store
+                .ingest_tap_report(&TapReportInput {
+                    tap_id,
+                    device_id: device,
+                    uid: "04010203040506",
+                    counter,
+                    decision: Some("denied"),
+                    reason: Some("expired"),
+                    time_uncertain: false,
+                    dev_ts: None,
+                    recv_ts: "2026-12-15T20:13:03Z",
+                    key_version: Some(1),
+                    kind: "consult",
+                })
+                .unwrap();
+        }
+
+        assert_eq!(
+            store.max_tap_seq_seen("keygate-frontdoor").unwrap(),
+            1110,
+            "an old id outranks a fresh collided one"
+        );
+        assert_eq!(store.max_tap_seq_seen("other-door").unwrap(), 9999);
+        assert_eq!(store.max_tap_seq_seen("unknown-door").unwrap(), 0);
     }
 
     /// A reader whose WAL sequence restarted reuses old tap_ids: `next_tap_seq`

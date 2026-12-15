@@ -1160,6 +1160,7 @@ fn test_no_pulse_ms_in_any_v2_payload() {
         }),
         counter_floor: 10,
         time_s: 1700000000,
+        seq_floor: None,
     };
     let ack_json = serde_json::to_string(&ack).unwrap();
     assert!(
@@ -1227,6 +1228,7 @@ fn test_no_key_material_outside_commission_topic() {
         }),
         counter_floor: 10,
         time_s: 1700000000,
+        seq_floor: None,
     };
     let ack_json = serde_json::to_string(&ack).unwrap();
     assert!(!ack_json.contains(&master_hex));

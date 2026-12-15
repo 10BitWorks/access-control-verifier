@@ -1755,6 +1755,23 @@ impl Store {
         rows.collect()
     }
 
+    /// Highest tap sequence number the verifier has ever recorded for a device.
+    ///
+    /// Ids are `<device>:<seq>`; a collision is stored as
+    /// `<tap_id>#<counter>`, and `CAST` stops at the `#`, so both forms yield
+    /// the sequence. A reader that restarted its numbering is told this floor
+    /// in its ack so it can jump past ids already in the history instead of
+    /// colliding on every tap.
+    pub fn max_tap_seq_seen(&self, device_id: &str) -> rusqlite::Result<u64> {
+        let max: Option<i64> = self.conn.query_row(
+            "SELECT MAX(CAST(substr(tap_id, instr(tap_id, ':') + 1) AS INTEGER))
+             FROM tap_reports WHERE device_id = ?1",
+            params![device_id],
+            |r| r.get(0),
+        )?;
+        Ok(max.unwrap_or(0).max(0) as u64)
+    }
+
     pub fn list_tap_reports(
         &self,
         limit: u32,

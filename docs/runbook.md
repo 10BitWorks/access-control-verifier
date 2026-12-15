@@ -1369,18 +1369,21 @@ both paths agreed by different routes.
 
 Two things this does not fix:
 
-- The door's actual outcome is recorded nowhere. The reader publishes its
-  final decision as a `report` after acting, but the report reuses the
-  consult's tap_id (`<device>:<seq>`), and `ingest_tap_report` treats any
-  repeated tap_id as a duplicate (deliberately, for QoS1 redelivery), so
-  the report is dropped. `tap_reports` therefore holds the verifier's
-  verdict only; nothing says whether the latch actually fired (as of
-  2026-12-15: 1003 consults granted, 28 denied, and 11 report rows — all
-  `cmac_fail` for non-DNA tags that never sent a consult). That mattered
-  on 2026-12-15: the consult row said `denied` while the latch was open,
-  and nothing in the database contradicted it. Storing the report, and
-  raising an anomaly when a report contradicts its consult, would have
-  surfaced that bug on day one.
+- ~~The door's actual outcome is recorded nowhere~~ **fixed in 0.6.4**.
+  The reader publishes its final decision as a `report` after acting, but
+  the report reuses the consult's tap_id (`<device>:<seq>`), and
+  `ingest_tap_report` treated any repeated tap_id as a duplicate
+  (deliberately, for QoS1 redelivery), so the report was dropped:
+  `tap_reports` held the verifier's verdict only, and nothing said whether
+  the latch actually fired (2026-12-15: the consult row said `denied`
+  while the latch was open, and nothing in the database contradicted it).
+  0.6.4 rekeys `tap_reports` to `(tap_id, kind)` — a redelivery repeats
+  both, so idempotency is unchanged — stores the report as its own row,
+  and raises a `verdict_mismatch` anomaly when a report contradicts its
+  consult. The mismatches you should expect are the legitimate ones: a
+  reader granting on a stale roster (multi-day offline past a member's
+  synced expiry, or a member provisioned elsewhere that has not synced
+  yet).
 - A reader offline at consult time falls back to its cached entry. That
   entry still carries the *invented* expiry (`now + acl_expiry_days`), so
   a lapsed member can open the door until that cached date passes. Closing
@@ -1472,5 +1475,15 @@ Door tap decisions live in `tap_reports` ("Tap Reports" panel): as of
 rows. The last true door-tap rows in `audit_log` are the v1-era
 `keygate1`/`keygate2` rows ending 2026-10-29, when the broker rule was
 still forwarding taps to `/v1/auth`.
+
+0.6.4 restructures the panel itself: the Audit Log table is gone, and the
+page carries three collapsed expanders instead — Access Attempts (tabbed
+per keygate device, with a Source badge separating the verifier's consult
+from the keygate's outcome and the member's name on every row),
+Provisioning Events, and Keygate Presence; the Anomaly Feed is collapsed
+too. `/v1/auth` and `EMQX_SHARED_SECRET` are removed outright; the
+`access/{id}/cmd` topic stays (the admin door override publishes there,
+and that override now writes an audit row instead of opening the latch
+unrecorded).
 
 

@@ -260,6 +260,45 @@
             font-weight: 500;
         }
 
+        /* Collapsible event sections (collapsed by default) */
+        details.card > summary {
+            cursor: pointer;
+            list-style: none;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+        }
+        details.card > summary::-webkit-details-marker { display: none; }
+        details.card > summary::after {
+            content: '+';
+            font-family: var(--font-mono);
+            font-size: 20px;
+            color: var(--on-surface-muted);
+        }
+        details.card[open] > summary::after { content: '\2013'; }
+        details.card[open] > summary { border-bottom: 1px solid var(--outline); padding-bottom: 14px; margin-bottom: 16px; }
+        details.card > summary h2 { font-size: 1.2rem; }
+
+        .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px 0; }
+        .tab-btn {
+            font-family: var(--font-mono);
+            font-size: 12px;
+            letter-spacing: 1px;
+            text-transform: uppercase;
+            padding: 6px 12px;
+            cursor: pointer;
+            background: #FAF7F0;
+            border: 1px solid var(--outline);
+            border-radius: 2px;
+            color: var(--on-surface);
+        }
+        .tab-btn.active { background: var(--primary); border-color: var(--primary); font-weight: 600; }
+        .badge-verifier { background: #ECE6DA; }
+        .badge-keygate { background: #DDE7DD; }
+        .badge-granted { background: #DDE7DD; }
+        .badge-denied { background: #F0DCDC; }
+
         /* Forms */
         form {
             background: #FAF7F0;
@@ -639,14 +678,14 @@
             </div>
         </section>
 
-        <!-- 4. DEVICES & V2 SYNC -->
+        <!-- 4. DEVICES & ROSTER SYNC -->
         <section class="card">
             <div class="card-header">
-                <h2>Devices & v2 Sync</h2>
+                <h2>Devices & Roster Sync</h2>
                 <span class="card-ref">FIG. 04 · READER / WRITER HARDWARE</span>
             </div>
             <p style="font-size: 13px; color: var(--on-surface-muted); margin-top: 0;">
-                Note: v2 sync facts (roster_gen / hello handshakes) stream live to verifier logs until Task 5 persistent telemetry lands.
+                Note: roster sync facts (roster_gen / hello handshakes) stream live to verifier logs.
             </p>
             <div class="table-wrap">
                 <table id="devices-table">
@@ -686,44 +725,58 @@
             </form>
         </section>
 
-        <!-- 6. AUDIT LOG -->
-        <section class="card">
-            <div class="card-header">
-                <h2>Audit Log (Recent 50)</h2>
-                <span class="card-ref">FIG. 06 · SYSTEM TAP LOG</span>
-            </div>
+        <!-- 6. ACCESS ATTEMPTS: every keygate tap, verifier decision + keygate outcome -->
+        <details class="card" id="access-attempts">
+            <summary>
+                <h2>Access Attempts</h2>
+                <span class="card-ref">DOOR EVENTS · VERIFIER + KEYGATE</span>
+            </summary>
             <div class="table-wrap">
-                <table id="audit-table">
-                    <tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Member</th><th>Counter</th><th>Decision</th><th>Reason</th></tr>
+                <div id="attempt-tabs" class="tabs"></div>
+                <table id="attempts-table">
+                    <tr><th>Time</th><th>UID</th><th>Member</th><th>Counter</th><th>Source</th><th>Decision</th><th>Reason</th></tr>
                 </table>
             </div>
-        </section>
+        </details>
 
-        <!-- 7. ANOMALY FEED -->
-        <section class="card">
-            <div class="card-header">
-                <h2>Anomaly Feed</h2>
-                <span class="card-ref">FIG. 07 · DIVERGENCE & FAULT MONITOR</span>
+        <!-- 7. PROVISIONING EVENTS -->
+        <details class="card" id="provisioning-events">
+            <summary>
+                <h2>Provisioning Events</h2>
+                <span class="card-ref">FOB ENROLLMENT · ARMED / DONE / FAILED</span>
+            </summary>
+            <div class="table-wrap">
+                <table id="provisioning-table">
+                    <tr><th>Time</th><th>Device</th><th>UID</th><th>Member</th><th>Event</th><th>Decision</th></tr>
+                </table>
             </div>
+        </details>
+
+        <!-- 8. KEYGATE PRESENCE -->
+        <details class="card" id="presence-events">
+            <summary>
+                <h2>Keygate Presence</h2>
+                <span class="card-ref">ONLINE / OFFLINE HEARTBEATS</span>
+            </summary>
+            <div class="table-wrap">
+                <table id="presence-table">
+                    <tr><th>Time</th><th>Device</th><th>State</th></tr>
+                </table>
+            </div>
+        </details>
+
+        <!-- 9. ANOMALY FEED -->
+        <details class="card" id="anomaly-feed">
+            <summary>
+                <h2>Anomaly Feed</h2>
+                <span class="card-ref">DIVERGENCE & FAULT MONITOR</span>
+            </summary>
             <div class="table-wrap">
                 <table id="anomalies-table">
                     <tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Kind</th><th>Detail</th></tr>
                 </table>
             </div>
-        </section>
-
-        <!-- 8. TAP REPORTS VIEW -->
-        <section class="card">
-            <div class="card-header">
-                <h2>Tap Reports (v2 Offline/Online Audit)</h2>
-                <span class="card-ref">FIG. 08 · V2 OUTBOX TAP INGEST</span>
-            </div>
-            <div class="table-wrap">
-                <table id="tap-reports-table">
-                    <tr><th>Tap ID</th><th>Time (Recv)</th><th>Device</th><th>UID</th><th>Counter</th><th>Decision</th><th>Reason</th><th>Time Uncertain</th><th>Kind</th></tr>
-                </table>
-            </div>
-        </section>
+        </details>
     </div>
 
     <script>
@@ -814,6 +867,59 @@
                 });
         }
 
+        // Access Attempts: one row per stored message — the verifier's
+        // consult and the keygate's final outcome share a tap id, so a tap
+        // that sent both shows as two rows (VERIFIER + KEYGATE). Tabs split
+        // the table per keygate device.
+        let attemptTab = null;
+        const attemptsByDevice = new Map();
+        function sourceBadge(kind) {
+            return kind === 'report'
+                ? '<span class="badge badge-keygate">KEYGATE</span>'
+                : '<span class="badge badge-verifier">VERIFIER</span>';
+        }
+        function decisionBadge(decision) {
+            if (decision === 'granted') return '<span class="badge badge-granted">granted</span>';
+            if (decision === 'denied') return '<span class="badge badge-denied">denied</span>';
+            return escapeHtml(decision || '');
+        }
+        function tapMemberLabel(r) {
+            if (r.display_name || r.username) {
+                return `${escapeHtml(r.display_name || '')} <code>${escapeHtml(r.username || '')}</code>`;
+            }
+            return `<code>${escapeHtml(r.uid)}</code>`;
+        }
+        function renderAttemptTabs(tabs) {
+            const bar = document.getElementById('attempt-tabs');
+            bar.innerHTML = '';
+            tabs.forEach(t => {
+                const b = document.createElement('button');
+                b.className = 'tab-btn' + (t === attemptTab ? ' active' : '');
+                b.textContent = `${t} (${attemptsByDevice.get(t).length})`;
+                b.onclick = () => { attemptTab = t; renderAttemptTabs(tabs); renderAttemptRows(); };
+                bar.appendChild(b);
+            });
+        }
+        function renderAttemptRows() {
+            const tbody = document.getElementById('attempts-table');
+            tbody.innerHTML = '<tr><th>Time</th><th>UID</th><th>Member</th><th>Counter</th><th>Source</th><th>Decision</th><th>Reason</th></tr>';
+            (attemptsByDevice.get(attemptTab) || []).forEach(r => {
+                const tr = document.createElement('tr');
+                if (r.time_uncertain) tr.className = 'row-warning';
+                const tapId = r.tap_id.includes('#')
+                    ? `<code>${escapeHtml(r.tap_id)}</code><br><span style="color:var(--on-surface-muted);">collision of <code>${escapeHtml(r.tap_id.split('#')[0])}</code></span>`
+                    : `<code>${escapeHtml(r.tap_id)}</code>`;
+                tr.innerHTML = `<td>${escapeHtml(String(r.recv_ts))}</td>`
+                    + `<td>${tapId}<br><code>${escapeHtml(r.uid)}</code></td>`
+                    + `<td>${tapMemberLabel(r)}</td>`
+                    + `<td>${escapeHtml(String(r.counter))}</td>`
+                    + `<td>${sourceBadge(r.kind)}</td>`
+                    + `<td>${decisionBadge(r.decision)}</td>`
+                    + `<td>${escapeHtml(r.reason || '')}</td>`;
+                tbody.appendChild(tr);
+            });
+        }
+
         async function load() {
             const token = getToken();
             const input = document.getElementById('admin-token-input');
@@ -884,16 +990,6 @@
                 });
             });
 
-            api('/audit').then(logs => {
-                const tbody = document.getElementById('audit-table');
-                tbody.innerHTML = '<tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Member</th><th>Counter</th><th>Decision</th><th>Reason</th></tr>';
-                logs.forEach(l => {
-                    const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${escapeHtml(String(l.id))}</td><td>${escapeHtml(l.ts)}</td><td>${l.device_id ? '<code>'+escapeHtml(l.device_id)+'</code>' : ''}</td><td>${l.uid ? '<code>'+escapeHtml(l.uid)+'</code>' : ''}</td><td>${memberLabel(l.member_key)}</td><td>${escapeHtml(String(l.counter || ''))}</td><td>${escapeHtml(l.decision)}</td><td>${escapeHtml(l.reason)}</td>`;
-                    tbody.appendChild(tr);
-                });
-            });
-
             api('/anomalies').then(anomalies => {
                 const tbody = document.getElementById('anomalies-table');
                 tbody.innerHTML = '<tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Kind</th><th>Detail</th></tr>';
@@ -904,18 +1000,41 @@
                 });
             });
 
-            api('/tap-reports').then(reports => {
-                const tbody = document.getElementById('tap-reports-table');
-                tbody.innerHTML = '<tr><th>Tap ID</th><th>Time (Recv)</th><th>Device</th><th>UID</th><th>Counter</th><th>Decision</th><th>Reason</th><th>Time Uncertain</th><th>Kind</th></tr>';
+            api('/tap-reports?limit=200').then(reports => {
+                attemptsByDevice.clear();
                 reports.forEach(r => {
+                    if (!attemptsByDevice.has(r.device_id)) attemptsByDevice.set(r.device_id, []);
+                    attemptsByDevice.get(r.device_id).push(r);
+                });
+                const tabs = [...attemptsByDevice.keys()].sort((a, b) => {
+                    if (a === 'keygate-frontdoor') return -1;
+                    if (b === 'keygate-frontdoor') return 1;
+                    return a.localeCompare(b);
+                });
+                if (!attemptTab || !tabs.includes(attemptTab)) attemptTab = tabs[0] || null;
+                renderAttemptTabs(tabs);
+                renderAttemptRows();
+            });
+
+            api('/provisioning?limit=100').then(events => {
+                const tbody = document.getElementById('provisioning-table');
+                tbody.innerHTML = '<tr><th>Time</th><th>Device</th><th>UID</th><th>Member</th><th>Event</th><th>Decision</th></tr>';
+                events.forEach(ev => {
                     const tr = document.createElement('tr');
-                    if (r.time_uncertain) {
-                        tr.className = 'row-warning';
-                    }
-                    const tuBadge = r.time_uncertain
-                        ? '<span class="badge badge-warning">UNCERTAIN</span>'
-                        : '<span style="color:var(--on-surface-muted);">exact</span>';
-                    tr.innerHTML = `<td><code>${escapeHtml(r.tap_id)}</code></td><td>${escapeHtml(r.recv_ts)}</td><td><code>${escapeHtml(r.device_id)}</code></td><td><code>${escapeHtml(r.uid)}</code></td><td>${escapeHtml(String(r.counter))}</td><td>${escapeHtml(r.decision || '')}</td><td>${escapeHtml(r.reason || '')}</td><td>${tuBadge}</td><td>${escapeHtml(r.kind)}</td>`;
+                    tr.innerHTML = `<td>${escapeHtml(ev.ts)}</td><td>${ev.device_id ? '<code>'+escapeHtml(ev.device_id)+'</code>' : ''}</td><td>${ev.uid ? '<code>'+escapeHtml(ev.uid)+'</code>' : ''}</td><td>${memberLabel(ev.member_key)}</td><td>${escapeHtml(ev.reason || '')}</td><td>${escapeHtml(ev.decision || '')}</td>`;
+                    tbody.appendChild(tr);
+                });
+            });
+
+            api('/presence?limit=100').then(events => {
+                const tbody = document.getElementById('presence-table');
+                tbody.innerHTML = '<tr><th>Time</th><th>Device</th><th>State</th></tr>';
+                events.forEach(ev => {
+                    const tr = document.createElement('tr');
+                    const badge = ev.decision === 'online'
+                        ? '<span class="badge badge-granted">online</span>'
+                        : '<span class="badge badge-denied">offline</span>';
+                    tr.innerHTML = `<td>${escapeHtml(ev.ts)}</td><td>${ev.device_id ? '<code>'+escapeHtml(ev.device_id)+'</code>' : ''}</td><td>${badge}</td>`;
                     tbody.appendChild(tr);
                 });
             });

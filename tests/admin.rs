@@ -34,7 +34,6 @@ fn setup() -> Fixture {
     let state = AppState {
         store,
         master: Key::from_hex(MASTER_HEX).unwrap(),
-        secret: "secret".to_string(),
         sink: Arc::new(NoopSink),
         jobs: Arc::new(access_control_verifier::writer::NoopJobPublisher),
     };
@@ -314,7 +313,6 @@ fn writer_fixture() -> Fixture {
     let state = AppState {
         store,
         master: Key::from_hex(MASTER_HEX).unwrap(),
-        secret: "secret".to_string(),
         sink: Arc::new(NoopSink),
         jobs: Arc::new(access_control_verifier::writer::NoopJobPublisher),
     };
@@ -431,7 +429,7 @@ async fn test_admin_page_renders_provisioning_section() {
 }
 
 #[tokio::test]
-async fn test_admin_page_renders_v2_surfaces() {
+async fn test_admin_page_renders_event_sections() {
     let f = setup();
     let mut builder = Request::builder().uri("/admin");
     builder = builder.header("Authorization", "Bearer test-token");
@@ -443,11 +441,35 @@ async fn test_admin_page_renders_v2_surfaces() {
         .unwrap();
     let html = String::from_utf8_lossy(&bytes);
 
-    // Audit table has member column (labelled "Member" since 0.6.0: the
-    // table resolves the pk member_key to "Display Name (username)")
+    // Access Attempts: tabbed per keygate device, member column present.
     assert!(
-        html.contains("<th>Member</th>"),
-        "audit log table missing Member header"
+        html.contains("id=\"attempts-table\""),
+        "access attempts table missing"
+    );
+    assert!(
+        html.contains("Access Attempts"),
+        "access attempts heading missing"
+    );
+    assert!(
+        html.contains("id=\"attempt-tabs\""),
+        "attempt device tabs missing"
+    );
+    assert!(html.contains("<th>Member</th>"), "member column missing");
+
+    // Provisioning + presence sections (the old Audit Log split apart).
+    assert!(
+        html.contains("Provisioning Events") && html.contains("id=\"provisioning-table\""),
+        "provisioning section missing"
+    );
+    assert!(
+        html.contains("Keygate Presence") && html.contains("id=\"presence-table\""),
+        "presence section missing"
+    );
+
+    // Event sections are collapsed expanders.
+    assert!(
+        html.contains("<details class=\"card\""),
+        "event sections must be <details> expanders"
     );
 
     // Anomaly Feed section and table
@@ -460,21 +482,24 @@ async fn test_admin_page_renders_v2_surfaces() {
         "anomaly feed heading missing"
     );
 
-    // Tap Reports section and table
+    // No protocol jargon in the UI.
     assert!(
-        html.contains("id=\"tap-reports-table\""),
-        "tap-reports table missing"
+        !html.contains("v2 Offline"),
+        "v2 wording must not appear in the UI"
     );
-    assert!(html.contains("Tap Reports"), "tap reports heading missing");
-
-    // Devices & v2 sync notice
     assert!(
-        html.contains("Devices &amp; v2 Sync") || html.contains("Devices & v2 Sync"),
-        "devices & v2 sync heading missing"
+        !html.contains("SYSTEM TAP LOG"),
+        "the misleading tap-log title is gone"
+    );
+
+    // Devices heading without protocol jargon
+    assert!(
+        html.contains("Devices &amp; Roster Sync") || html.contains("Devices & Roster Sync"),
+        "devices heading missing"
     );
     assert!(
         html.contains("roster_gen / hello handshakes"),
-        "v2 sync streaming note missing"
+        "roster sync streaming note missing"
     );
 }
 
@@ -648,7 +673,6 @@ fn setup_door_fixture() -> DoorOverrideFixture {
     let state = AppState {
         store,
         master: Key::from_hex(MASTER_HEX).unwrap(),
-        secret: "secret".to_string(),
         sink: sink.clone(),
         jobs: Arc::new(access_control_verifier::writer::NoopJobPublisher),
     };

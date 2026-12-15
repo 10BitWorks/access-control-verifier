@@ -373,12 +373,15 @@ impl Store {
         // tag reads as `expired_membership`, which is the right answer for
         // a deleted user).
         migration.mapped_users = username_to_pk.len();
-        migration.unmapped_members = tx.query_row(
-            "SELECT COUNT(*) FROM members
-             WHERE source = 'authentik' AND (username IS NULL OR username = '')",
-            [],
-            |row| row.get(0),
-        )?;
+        migration.unmapped_members = {
+            let n: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM members
+                 WHERE source = 'authentik' AND (username IS NULL OR username = '')",
+                [],
+                |row| row.get(0),
+            )?;
+            n.max(0) as usize
+        };
 
         tx.execute(
             "INSERT INTO config (key, value) VALUES ('member_key_scheme', ?1)
@@ -1571,8 +1574,13 @@ impl Store {
     pub fn tap_report_by_id(&self, tap_id: &str) -> rusqlite::Result<Option<TapReportRow>> {
         self.conn
             .query_row(
-                "SELECT tap_id, device_id, uid, counter, decision, reason, time_uncertain, dev_ts, recv_ts, key_version, kind
-                 FROM tap_reports WHERE tap_id = ?1",
+                "SELECT tr.tap_id, tr.device_id, tr.uid, tr.counter, tr.decision, tr.reason,
+                        tr.time_uncertain, tr.dev_ts, tr.recv_ts, tr.key_version, tr.kind,
+                        m.username, m.display_name
+                 FROM tap_reports tr
+                 LEFT JOIN tags t ON t.uid = tr.uid
+                 LEFT JOIN members m ON m.member_key = t.member_key
+                 WHERE tr.tap_id = ?1",
                 params![tap_id],
                 |r| {
                     Ok(TapReportRow {
@@ -1587,6 +1595,8 @@ impl Store {
                         recv_ts: r.get(8)?,
                         key_version: r.get(9)?,
                         kind: r.get(10)?,
+                        username: r.get(11)?,
+                        display_name: r.get(12)?,
                     })
                 },
             )
@@ -1632,8 +1642,13 @@ impl Store {
         //    row instead of being swallowed as a "duplicate" (v0.6.4).
         let existing: Option<TapReportRow> = tx
             .query_row(
-                "SELECT tap_id, device_id, uid, counter, decision, reason, time_uncertain, dev_ts, recv_ts, key_version, kind
-                 FROM tap_reports WHERE tap_id = ?1 AND kind = ?2",
+                "SELECT tr.tap_id, tr.device_id, tr.uid, tr.counter, tr.decision, tr.reason,
+                        tr.time_uncertain, tr.dev_ts, tr.recv_ts, tr.key_version, tr.kind,
+                        m.username, m.display_name
+                 FROM tap_reports tr
+                 LEFT JOIN tags t ON t.uid = tr.uid
+                 LEFT JOIN members m ON m.member_key = t.member_key
+                 WHERE tr.tap_id = ?1 AND tr.kind = ?2",
                 params![report.tap_id, report.kind],
                 |r| {
                     Ok(TapReportRow {
@@ -1648,6 +1663,8 @@ impl Store {
                         recv_ts: r.get(8)?,
                         key_version: r.get(9)?,
                         kind: r.get(10)?,
+                        username: r.get(11)?,
+                        display_name: r.get(12)?,
                     })
                 },
             )
@@ -1898,21 +1915,26 @@ impl Store {
         uid: Option<&str>,
     ) -> rusqlite::Result<Vec<TapReportRow>> {
         let mut sql = String::from(
-            "SELECT tap_id, device_id, uid, counter, decision, reason, time_uncertain, dev_ts, recv_ts, key_version, kind
-             FROM tap_reports WHERE 1=1",
+            "SELECT tr.tap_id, tr.device_id, tr.uid, tr.counter, tr.decision, tr.reason,
+                    tr.time_uncertain, tr.dev_ts, tr.recv_ts, tr.key_version, tr.kind,
+                    m.username, m.display_name
+             FROM tap_reports tr
+             LEFT JOIN tags t ON t.uid = tr.uid
+             LEFT JOIN members m ON m.member_key = t.member_key
+             WHERE 1=1",
         );
         let mut binds: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(d) = device_id {
             binds.push(rusqlite::types::Value::Text(d.to_string()));
-            sql.push_str(&format!(" AND device_id = ?{}", binds.len()));
+            sql.push_str(&format!(" AND tr.device_id = ?{}", binds.len()));
         }
         if let Some(u) = uid {
             binds.push(rusqlite::types::Value::Text(u.to_string()));
-            sql.push_str(&format!(" AND uid = ?{}", binds.len()));
+            sql.push_str(&format!(" AND tr.uid = ?{}", binds.len()));
         }
         binds.push(rusqlite::types::Value::Integer(i64::from(limit)));
         sql.push_str(&format!(
-            " ORDER BY recv_ts DESC, tap_id DESC LIMIT ?{}",
+            " ORDER BY tr.recv_ts DESC, tr.tap_id DESC LIMIT ?{}",
             binds.len()
         ));
 
@@ -1931,6 +1953,80 @@ impl Store {
                 recv_ts: r.get(8)?,
                 key_version: r.get(9)?,
                 kind: r.get(10)?,
+                username: r.get(11)?,
+                display_name: r.get(12)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Presence flaps (`online` / `offline` LWT and refreshes). Kept apart
+    /// from access events so the ~20-per-day heartbeats cannot drown them.
+    pub fn list_presence_events(
+        &self,
+        limit: u32,
+        device_id: Option<&str>,
+    ) -> rusqlite::Result<Vec<AuditInfo>> {
+        let mut sql = String::from(
+            "SELECT id, ts, device_id, uid, counter, decision, reason, member_key
+             FROM audit_log WHERE decision IN ('online', 'offline')",
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(d) = device_id {
+            binds.push(rusqlite::types::Value::Text(d.to_string()));
+            sql.push_str(&format!(" AND device_id = ?{}", binds.len()));
+        }
+        binds.push(rusqlite::types::Value::Integer(i64::from(limit)));
+        sql.push_str(&format!(" ORDER BY id DESC LIMIT ?{}", binds.len()));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            Ok(AuditInfo {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                device_id: r.get(2)?,
+                uid: r.get(3)?,
+                counter: r.get(4)?,
+                decision: r.get(5)?,
+                reason: r.get(6)?,
+                member_key: r.get(7)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Provisioning events: arming, job completion and job failure, from
+    /// both the admin panel and member self-service.
+    pub fn list_provisioning_events(
+        &self,
+        limit: u32,
+        device_id: Option<&str>,
+    ) -> rusqlite::Result<Vec<AuditInfo>> {
+        const PROVISIONING_REASONS: &str = "'provision_armed', 'job_done', 'job_failed', \
+             'self_service_provision_armed', 'self_service_revoked', 'self_service_tag_revoked'";
+        let mut sql = format!(
+            "SELECT id, ts, device_id, uid, counter, decision, reason, member_key
+             FROM audit_log WHERE reason IN ({PROVISIONING_REASONS})"
+        );
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(d) = device_id {
+            binds.push(rusqlite::types::Value::Text(d.to_string()));
+            sql.push_str(&format!(" AND device_id = ?{}", binds.len()));
+        }
+        binds.push(rusqlite::types::Value::Integer(i64::from(limit)));
+        sql.push_str(&format!(" ORDER BY id DESC LIMIT ?{}", binds.len()));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+            Ok(AuditInfo {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                device_id: r.get(2)?,
+                uid: r.get(3)?,
+                counter: r.get(4)?,
+                decision: r.get(5)?,
+                reason: r.get(6)?,
+                member_key: r.get(7)?,
             })
         })?;
         rows.collect()
@@ -2261,6 +2357,11 @@ pub struct TapReportRow {
     pub recv_ts: String,
     pub key_version: Option<i64>,
     pub kind: String,
+    /// Display identity of the member behind the tapped tag, resolved through
+    /// `tags → members` at query time. `None` for a UID with no tag row
+    /// (random or cloned cards that fail CMAC).
+    pub username: Option<String>,
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]

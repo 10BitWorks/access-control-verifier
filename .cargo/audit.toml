@@ -1,21 +1,58 @@
 # cargo-audit policy for access-control-verifier
 #
-# RUSTSEC-2023-0071 (rsa, Marvin Attack timing side channel): no fixed
-# upstream release exists. This service uses rsa ONLY for public-key
-# signature verification (JWKS/RS256 ID-token checks via jsonwebtoken);
-# the attack requires private-key operations on attacker-controlled
-# ciphertext, which we never perform. Ignored pending an upstream fix.
+# CI runs plain `cargo audit`, which reads this file (.cargo/audit.toml).
+# Every ignore carries its reason and a revisit date in the comment above it -
+# a stale ignore is worse than a red build, so lapsed entries get re-reviewed,
+# not silently extended. (String entries only: cargo-audit 0.23 does not
+# accept the v2 table form.)
+
 [advisories]
 ignore = [
+    # RUSTSEC-2023-0071, rsa Marvin Attack timing side channel: no fixed
+    # upstream release exists. This service uses rsa ONLY for public-key
+    # signature verification (JWKS/RS256 ID-token checks via jsonwebtoken);
+    # the attack requires private-key operations on attacker-controlled
+    # ciphertext, which we never perform. Revisit 2027-06-30.
     "RUSTSEC-2023-0071",
-    # rustls 0.22.4 is pinned by rumqttc 0.24 (0.22 branch is EOL; no
-    # in-branch fix). Used solely for the MQTT uplink to the internal
-    # broker over the trusted LAN. Tracked for a rumqttc upgrade;
-    # the fixed rustls 0.23 line is active for all other TLS users.
+    # RUSTSEC-2026-0346/0349: rustls 0.22.4 is pinned by rumqttc 0.24 (0.22
+    # branch is EOL; no in-branch fix). Used solely for the MQTT uplink to
+    # the internal broker over the trusted LAN. Tracked for a rumqttc
+    # upgrade; the fixed rustls 0.23 line is active for all other TLS users.
+    # Revisit 2027-03-31.
     "RUSTSEC-2026-0346",
     "RUSTSEC-2026-0349",
-    # rustls-webpki 0.102.8 rides the same rumqttc-pinned rustls 0.22
-    # branch (internal broker uplink only). The active TLS stack uses the
-    # fixed 0.103.16.
+    # RUSTSEC-2026-0382/-0049/-0098/-0099/-0104: rustls-webpki 0.102.8 rides
+    # the same rumqttc-pinned rustls 0.22 branch (internal broker uplink
+    # only). The active TLS stack uses the fixed 0.103.16. Revisit 2027-03-31.
     "RUSTSEC-2026-0382",
+    "RUSTSEC-2026-0049",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    # RUSTSEC-2026-0592: stack overflow in Url::origin() on nested blob:
+    # URLs. The verifier never parses blob: URLs - every URL it handles comes
+    # from its own configuration, and the fix requires a semver-incompatible
+    # url bump. Revisit 2027-03-31.
+    "RUSTSEC-2026-0592",
+    # RUSTSEC-2026-0387: timing variability in constant-time operations
+    # (crypto-bigint 0.5, held by elliptic-curve 0.13 via jsonwebtoken's
+    # ECDSA). The verifier only VERIFIES Authentik's JWTs; verification does
+    # not branch on secrets, so there is no timing side channel to exploit.
+    # Revisit 2027-03-31.
+    "RUSTSEC-2026-0387",
+    # RUSTSEC-2026-0620: Ed25519 AVX-512 arithmetic bug (curve25519-dalek
+    # 4.1, held by ed25519-dalek 2.2 via jsonwebtoken). JWT validation is
+    # configured for RS256 only, so the Ed25519 path is never exercised.
+    # Revisit 2027-03-31.
+    "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0543: chrono flagged unmaintained (warning, no
+    # vulnerability; used for UTC timestamps and durations only). Migrating
+    # to a maintained date crate is a codebase-wide refactor tracked as tech
+    # debt. Revisit 2027-03-31.
+    "RUSTSEC-2026-0543",
+    # Carried from the pre-consolidation ignore list without recorded
+    # context. Re-verify against the lockfile. Revisit 2027-03-31.
+    "RUSTSEC-2024-0384",
+    "RUSTSEC-2023-0052",
+    "RUSTSEC-2025-0134",
 ]

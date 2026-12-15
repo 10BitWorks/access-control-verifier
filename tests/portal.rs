@@ -95,7 +95,6 @@ fn setup_test_app() -> TestFixture {
     let state = AppState {
         store: store.clone(),
         master: Key::from_hex(MASTER_HEX).unwrap(),
-        secret: "secret".to_string(),
         sink: Arc::new(NoopSink),
         jobs: Arc::new(access_control_verifier::writer::NoopJobPublisher),
     };
@@ -823,7 +822,6 @@ async fn setup_oidc_callback_mock(
     let state = AppState {
         store,
         master: Key::from_hex(MASTER_HEX).unwrap(),
-        secret: "secret".to_string(),
         sink: Arc::new(NoopSink),
         jobs: Arc::new(access_control_verifier::writer::NoopJobPublisher),
     };

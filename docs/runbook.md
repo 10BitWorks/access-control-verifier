@@ -1385,11 +1385,13 @@ Two things this does not fix:
   synced expiry, or a member provisioned elsewhere that has not synced
   yet).
 - A reader offline at consult time falls back to its cached entry. That
-  entry still carries the *invented* expiry (`now + acl_expiry_days`), so
-  a lapsed member can open the door until that cached date passes. Closing
-  that requires driving `active_until` from the CiviCRM membership end
-  date (the verifier currently never reads it) and pruning the group on a
-  timer instead of only at Authentik login.
+  entry used to carry the *invented* expiry (`now + acl_expiry_days`), so
+  a lapsed member could open the door until that cached date passed.
+  0.8.0 drives `active_until` from the CiviCRM membership end date (see
+  §6.13), which bounds the offline window by the membership itself.
+  Pruning still happens only via the sync's CiviCRM view (the Authentik
+  group is refreshed at sign-in), but a group member whose CiviCRM
+  memberships have all lapsed is pruned hourly regardless of sign-in.
 
 #### 6.10 A reused tap_id replayed an old verdict (2026-12-15, 0.6.2–0.6.3)
 
@@ -1521,3 +1523,30 @@ verifier sent; the state was wrong, not the waiting.
 
 
 
+
+#### 6.13 Real membership end dates from CiviCRM (0.8.0)
+
+`members.active_until` had been an invented window — sync time plus
+`acl_expiry_days` (35) — since 0.5.0: it bounded offline validity but
+knew nothing about when a membership actually ends. 0.8.0 replaces it
+with the real thing. When `CIVICRM_API_URL` / `CIVICRM_AUTH` /
+`CIVICRM_KEY` are configured, the hourly sync queries CiviCRM APIv4 for
+each group member's admitted memberships (the same statuses the login
+policy admits: Current/New/Grace/Pending, matched through the
+`attributes.civicrm.contact_id` anchor that policy refreshes at every
+login) and sets `active_until` to the latest end date. The reader's
+existing grace logic (`grace_days`) applies on top; an admitted
+membership without an end date (e.g. Pending) keeps the invented window.
+
+A group member whose CiviCRM memberships have all left the admitted
+statuses has lapsed: their member row is pruned and their tags emit
+revoked roster events on that cycle — CiviCRM is the membership truth;
+the Authentik group is a cache. This is what finally shrinks the
+"lapses are noticed only at sign-in" gap to just the group membership
+itself (end dates and lapsed state now refresh hourly without any
+sign-in). Two safety properties: a failed CiviCRM fetch is fail-open
+(the cycle keeps the invented expiry rather than locking members out),
+and the ALLOW-override rescue from 0.7.0 still applies — a pruned
+member's roster event carries the ALLOW flag via the same projection.
+No startup migration: `active_until` is rewritten on the next hourly
+sync (first run after deploy: all 72 members converged to real dates).

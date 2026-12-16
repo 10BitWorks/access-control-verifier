@@ -211,6 +211,38 @@ async fn admin_flow_overrides_and_devices() {
     assert_eq!(devices[0]["offline_verify"], true);
 }
 
+/// Removing a device drops it from the roster (history keeps its device
+/// name); removing an unknown device 404s.
+#[tokio::test]
+async fn admin_can_delete_device() {
+    let f = setup();
+
+    let (status, _) = post(
+        &f.app,
+        "/admin/api/devices",
+        Some("test-token"),
+        json!({ "device_id": "retired-01", "role": "gate", "offline_verify": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = del(&f.app, "/admin/api/devices/retired-01", Some("test-token")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let (_, body) = get(&f.app, "/admin/api/devices", Some("test-token")).await;
+    assert!(
+        !body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["device_id"] == "retired-01"),
+        "removed device must leave the roster"
+    );
+
+    let (status, _) = del(&f.app, "/admin/api/devices/retired-01", Some("test-token")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn admin_set_device_role() {
     let f = setup();

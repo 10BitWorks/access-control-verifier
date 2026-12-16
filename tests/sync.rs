@@ -12,10 +12,22 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn test_config(server_url: String) -> SyncConfig {
     SyncConfig {
-        authentik_url: server_url,
+        authentik_url: server_url.clone(),
         authentik_token: "test-token-123".to_string(),
         authentik_group: "status_current".to_string(),
         sync_interval_minutes: 60,
+        civicrm: None,
+    }
+}
+
+fn test_config_with_civi(server_url: String) -> SyncConfig {
+    SyncConfig {
+        civicrm: Some(access_control_verifier::sync::CiviConfig {
+            api_url: format!("{server_url}/members/ajax/api4"),
+            auth: "test-auth".to_string(),
+            key: "test-key".to_string(),
+        }),
+        ..test_config(server_url)
     }
 }
 
@@ -805,5 +817,189 @@ async fn test_fresh_database_starts_on_pk_scheme() {
         store.lock().unwrap().member_key_scheme().as_deref(),
         Some("pk"),
         "no legacy rows → nothing to migrate"
+    );
+}
+
+fn user_with_contact(pk: u64, username: &str, contact_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "pk": pk,
+        "username": username,
+        "name": username,
+        "attributes": { "civicrm": { "contact_id": contact_id } }
+    })
+}
+
+fn civi_response(values: serde_json::Value) -> serde_json::Value {
+    // APIv4 wraps rows in {"error_code": 0, "values": [...]}
+    serde_json::json!({ "error_code": 0, "values": values })
+}
+
+fn member_count(file: &NamedTempFile) -> i64 {
+    let conn = db_conn(file);
+    conn.query_row("SELECT COUNT(*) FROM members", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn latest_entry_flags(file: &NamedTempFile) -> u8 {
+    use access_control_verifier::sync_projection::{RosterEntry, ROSTER_ENTRY_SIZE};
+    let conn = db_conn(file);
+    let blob: String = conn
+        .query_row(
+            "SELECT entry_blob FROM roster_events ORDER BY roster_gen DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bytes = hex::decode(blob).unwrap();
+    let mut buf = [0u8; ROSTER_ENTRY_SIZE];
+    buf.copy_from_slice(&bytes);
+    RosterEntry::decode(&buf).flags
+}
+
+#[tokio::test]
+async fn test_civi_end_date_drives_active_until() {
+    let mock_server = MockServer::start().await;
+    let config = test_config_with_civi(mock_server.uri());
+    let db_file = NamedTempFile::new().unwrap();
+    let store = open_store(&db_file);
+
+    Mock::given(method("GET"))
+        .and(path("/api/v3/core/users/"))
+        .and(header("Authorization", "Bearer test-token-123"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(one_page(vec![user_with_contact(1, "alice", "42")])),
+        )
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/members/ajax/api4/Membership/get"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(civi_response(
+            serde_json::json!([{ "contact_id": 42, "end_date": "2027-06-30" }]),
+        )))
+        .mount(&mock_server)
+        .await;
+
+    let stats: SyncStats = run_sync_cycle(store.clone(), &config)
+        .await
+        .expect("sync should succeed");
+    assert_eq!(stats.added_or_updated, 1);
+    assert_eq!(stats.lapsed, 0);
+
+    // The real CiviCRM end date replaces the invented one (end of day UTC).
+    assert_eq!(
+        member_field(&db_file, "1", "active_until"),
+        "2027-06-30T23:59:59Z"
+    );
+}
+
+#[tokio::test]
+async fn test_civi_lapsed_member_is_pruned_and_revoked() {
+    use access_control_verifier::sync_projection::FLAG_REVOKED;
+
+    let mock_server = MockServer::start().await;
+    let config = test_config_with_civi(mock_server.uri());
+    let db_file = NamedTempFile::new().unwrap();
+    let store = open_store(&db_file);
+    store
+        .lock()
+        .unwrap()
+        .enroll_tag("04010203040506", "1", 1, "2026-12-15T00:00:00Z")
+        .unwrap();
+
+    let users_mock = Mock::given(method("GET"))
+        .and(path("/api/v3/core/users/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(one_page(vec![user_with_contact(1, "alice", "42")])),
+        )
+        .up_to_n_times(u64::MAX);
+    users_mock.mount(&mock_server).await;
+
+    // Cycle 1: CiviCRM shows an admitted membership with an end date — the
+    // member is admitted and trusts CiviCRM's date.
+    Mock::given(method("POST"))
+        .and(path("/members/ajax/api4/Membership/get"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(civi_response(serde_json::json!([
+                { "contact_id": 42, "end_date": "2027-06-30" }
+            ]))),
+        )
+        .up_to_n_times(1)
+        .mount(&mock_server)
+        .await;
+    let stats1: SyncStats = run_sync_cycle(store.clone(), &config)
+        .await
+        .expect("first sync should succeed");
+    assert_eq!(stats1.added_or_updated, 1);
+    assert_eq!(stats1.lapsed, 0);
+    assert_eq!(
+        member_field(&db_file, "1", "active_until"),
+        "2027-06-30T23:59:59Z"
+    );
+
+    // Cycle 2: the same contact now has no membership in an admitted status —
+    // the person lapsed. The member row is pruned and the tag revoked.
+    Mock::given(method("POST"))
+        .and(path("/members/ajax/api4/Membership/get"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(civi_response(serde_json::json!([]))),
+        )
+        .mount(&mock_server)
+        .await;
+    let stats2: SyncStats = run_sync_cycle(store.clone(), &config)
+        .await
+        .expect("second sync should succeed");
+    assert_eq!(stats2.added_or_updated, 0);
+    assert_eq!(stats2.lapsed, 1);
+    assert_eq!(stats2.removed, 1, "the lapsed member's row is pruned");
+
+    assert_eq!(member_count(&db_file), 0);
+
+    // The prune emits a revoked roster event so delta syncs carry it, and
+    // the active tag's entry_gen was bumped.
+    assert_eq!(latest_entry_flags(&db_file) & FLAG_REVOKED, FLAG_REVOKED);
+    let gen: i64 = {
+        let conn = db_conn(&db_file);
+        conn.query_row(
+            "SELECT entry_gen FROM tags WHERE uid = '04010203040506'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(gen, 3, "bumped once by cycle 1 and once by the prune");
+}
+
+#[tokio::test]
+async fn test_no_civi_config_keeps_invented_expiry() {
+    let mock_server = MockServer::start().await;
+    let config = test_config(mock_server.uri());
+    let db_file = NamedTempFile::new().unwrap();
+    let store = open_store(&db_file);
+
+    Mock::given(method("GET"))
+        .and(path("/api/v3/core/users/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(one_page(vec![user_with_contact(1, "alice", "42")])),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let stats: SyncStats = run_sync_cycle(store.clone(), &config)
+        .await
+        .expect("sync should succeed");
+    assert_eq!(stats.added_or_updated, 1);
+    assert_eq!(stats.lapsed, 0);
+
+    let expected = (chrono::Utc::now() + chrono::Duration::days(35))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    assert_eq!(
+        member_field(&db_file, "1", "active_until"),
+        expected,
+        "without CiviCRM the invented 35-day window stands"
     );
 }

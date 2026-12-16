@@ -21,6 +21,7 @@ pub fn router(state: AppState) -> Router {
         .route("/members", get(list_members))
         .route("/devices", get(list_devices).post(upsert_device))
         .route("/devices/{device_id}/role", post(set_device_role))
+        .route("/devices/{device_id}", delete(delete_device))
         .route("/door/open", post(open_door))
         .route("/jobs", post(arm_job))
         .route("/jobs/pending", get(pending_jobs))
@@ -641,6 +642,33 @@ async fn list_audit(State(state): State<AppState>, Query(query): Query<AuditQuer
 struct DeviceEventQuery {
     limit: Option<u32>,
     device: Option<String>,
+}
+
+/// Remove a device from the fleet roster. Historical events keep their
+/// device name (tap rows are not deleted); a live client re-registers itself
+/// on its next presence publish.
+async fn delete_device(
+    State(state): State<AppState>,
+    axum::extract::Path(device_id): axum::extract::Path<String>,
+) -> Response {
+    let mut store = state.store.lock().expect("store lock poisoned");
+    match store.delete_device(&device_id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(json!({ "status": "removed", "device_id": device_id })),
+        )
+            .into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "unknown device" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_presence(

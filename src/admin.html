@@ -613,21 +613,14 @@
             </div>
         </header>
 
-        <div id="auth-banner">
-            <label for="admin-token-input">Admin Token:</label>
-            <input type="password" id="admin-token-input" placeholder="Bearer Token (e.g. admintest123)">
-            <button id="save-token-btn" onclick="saveToken()">Save Token</button>
-            <span id="auth-status"></span>
-        </div>
-
         <div id="error" class="error"></div>
 
         <!-- 1. PROVISIONING (Moved to TOP of content area) -->
-        <section id="provision" class="card">
-            <div class="card-header">
+        <details id="provision" class="card">
+            <summary>
                 <h2>Provisioning (Tap-to-Enroll)</h2>
                 <span class="card-ref">FIG. 01 · WRITER DISPATCH</span>
-            </div>
+            </summary>
             <form id="provision-form">
                 <select id="prov-device"></select>
                 <select id="prov-member"></select>
@@ -642,14 +635,14 @@
                     <tr><th>Job</th><th>Device</th><th>Member</th><th>UID</th><th>Created</th><th>Expires</th><th>Action</th></tr>
                 </table>
             </div>
-        </section>
+        </details>
 
         <!-- 2. TAGS -->
-        <section class="card">
-            <div class="card-header">
+        <details class="card">
+            <summary>
                 <h2>Tags</h2>
                 <span class="card-ref">FIG. 02 · NFC NTAG 424 ROSTER</span>
-            </div>
+            </summary>
             <div class="table-wrap">
                 <table id="tags-table">
                     <tr><th>UID</th><th>Member</th><th>Status</th><th>Version</th><th>Counter</th><th>Enrolled</th><th>Action</th></tr>
@@ -663,27 +656,27 @@
                 <input type="number" id="enroll-version" placeholder="Key Version" value="1" required>
                 <button type="submit">Enroll</button>
             </form>
-        </section>
+        </details>
 
         <!-- 3. MEMBERS -->
-        <section class="card">
-            <div class="card-header">
+        <details class="card">
+            <summary>
                 <h2>Members</h2>
                 <span class="card-ref">FIG. 03 · AUTHENTIK SYNC</span>
-            </div>
+            </summary>
             <div class="table-wrap">
                 <table id="members-table">
                     <tr><th>Username</th><th>Display Name</th><th>Authentik ID</th><th>Active Until</th><th>Source</th></tr>
                 </table>
             </div>
-        </section>
+        </details>
 
         <!-- 4. DEVICES & ROSTER SYNC -->
-        <section class="card">
-            <div class="card-header">
+        <details class="card">
+            <summary>
                 <h2>Devices & Roster Sync</h2>
                 <span class="card-ref">FIG. 04 · READER / WRITER HARDWARE</span>
-            </div>
+            </summary>
             <p style="font-size: 13px; color: var(--on-surface-muted); margin-top: 0;">
                 Note: roster sync facts (roster_gen / hello handshakes) stream live to verifier logs.
             </p>
@@ -700,14 +693,14 @@
                 <label><input type="checkbox" id="dev-offline"> Offline Verify</label>
                 <button type="submit">Save Device</button>
             </form>
-        </section>
+        </details>
 
         <!-- 5. OVERRIDES -->
-        <section class="card">
-            <div class="card-header">
+        <details class="card">
+            <summary>
                 <h2>Overrides</h2>
                 <span class="card-ref">FIG. 05 · ACCESS POLICIES & BANS</span>
-            </div>
+            </summary>
             <div class="table-wrap">
                 <table id="overrides-table">
                     <tr><th>ID</th><th>Member</th><th>UID</th><th>Kind</th><th>Expires</th><th>Note</th><th>Created</th></tr>
@@ -719,11 +712,11 @@
                 <select id="ov-member"></select>
                 <input type="text" id="ov-uid" placeholder="UID (optional)">
                 <select id="ov-kind"><option value="ban">Ban</option><option value="allow">Allow</option></select>
-                <input type="text" id="ov-expires" placeholder="Expires At (ISO8601, optional)">
+                <input type="datetime-local" id="ov-expires">
                 <input type="text" id="ov-note" placeholder="Note">
                 <button type="submit">Create</button>
             </form>
-        </section>
+        </details>
 
         <!-- 6. ACCESS ATTEMPTS: every keygate tap, verifier decision + keygate outcome -->
         <details class="card" id="access-attempts">
@@ -780,37 +773,45 @@
     </div>
 
     <script>
-        function getToken() {
-            const urlParams = new URLSearchParams(window.location.search);
-            const urlToken = urlParams.get('token');
-            if (urlToken) {
-                localStorage.setItem('admin_token', urlToken);
-                return urlToken;
-            }
-            return localStorage.getItem('admin_token') || '';
+        // Timestamps: the server keeps RFC3339 (UTC); the panel renders them
+        // as relative time in the shop's timezone (America/Chicago), with the
+        // exact stamp on hover.
+        const TZ = 'America/Chicago';
+        function parseTs(s) {
+            if (!s) return null;
+            // RFC3339 with up to nanosecond precision; trim the fraction to
+            // milliseconds so every engine parses it.
+            const m = String(s).match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/);
+            if (!m) { const d = new Date(s); return isNaN(d) ? null : d; }
+            const frac = (m[2] || '').slice(0, 3).padEnd(3, '0');
+            return new Date(`${m[1]}.${frac}${m[3] || 'Z'}`);
         }
-
-        function saveToken() {
-            const val = document.getElementById('admin-token-input').value.trim();
-            if (val) {
-                localStorage.setItem('admin_token', val);
-                document.cookie = `admin_token=${val}; path=/; max-age=2592000; SameSite=Lax`;
-                document.getElementById('auth-status').innerText = 'Token saved.';
-                load();
-            }
+        function fmtExact(d) {
+            return d.toLocaleString('en-US', {
+                timeZone: TZ, year: 'numeric', month: 'short', day: 'numeric',
+                hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+            });
+        }
+        function fmtRel(d) {
+            const s = Math.round((Date.now() - d.getTime()) / 1000);
+            const abs = Math.abs(s);
+            const [unit, n] = abs < 60 ? ['second', abs]
+                : abs < 3600 ? ['minute', Math.round(abs / 60)]
+                : abs < 86400 ? ['hour', Math.round(abs / 3600)]
+                : ['day', Math.round(abs / 86400)];
+            const label = `${n} ${unit}${n === 1 ? '' : 's'}`;
+            return s >= 0 ? `${label} ago` : `in ${label}`;
+        }
+        function fmtTime(s) {
+            const d = parseTs(s);
+            if (!d) return escapeHtml(s || '');
+            return `<span title="${escapeHtml(fmtExact(d))}">${escapeHtml(fmtRel(d))}</span>`;
         }
 
         async function api(path, options = {}) {
-            const token = getToken();
-            options.headers = options.headers || {};
-            if (token) {
-                options.headers['Authorization'] = 'Bearer ' + token;
-            }
-
             const res = await fetch('/admin/api' + path, options);
             if (res.status === 401) {
-                document.getElementById('auth-status').innerText = 'Invalid token. Enter admin bearer token above.';
-                document.getElementById('error').innerText = '401 Unauthorized - Please enter valid Admin Token.';
+                document.getElementById('error').innerText = 'Session expired — reload the page to sign in with Authentik.';
                 throw new Error('Unauthorized');
             }
             if (!res.ok) {
@@ -870,9 +871,11 @@
         // Access Attempts: one row per stored message — the verifier's
         // consult and the keygate's final outcome share a tap id, so a tap
         // that sent both shows as two rows (VERIFIER + KEYGATE). Tabs split
-        // the table per keygate device.
+        // the table per keygate device; only devices in the fleet roster
+        // (removed test devices keep their history out of the tabs).
         let attemptTab = null;
         const attemptsByDevice = new Map();
+        const knownDevices = new Set();
         function sourceBadge(kind) {
             return kind === 'report'
                 ? '<span class="badge badge-keygate">KEYGATE</span>'
@@ -909,7 +912,7 @@
                 const tapId = r.tap_id.includes('#')
                     ? `<code>${escapeHtml(r.tap_id)}</code><br><span style="color:var(--on-surface-muted);">collision of <code>${escapeHtml(r.tap_id.split('#')[0])}</code></span>`
                     : `<code>${escapeHtml(r.tap_id)}</code>`;
-                tr.innerHTML = `<td>${escapeHtml(String(r.recv_ts))}</td>`
+                tr.innerHTML = `<td>${fmtTime(r.recv_ts)}</td>`
                     + `<td>${tapId}<br><code>${escapeHtml(r.uid)}</code></td>`
                     + `<td>${tapMemberLabel(r)}</td>`
                     + `<td>${escapeHtml(String(r.counter))}</td>`
@@ -921,12 +924,6 @@
         }
 
         async function load() {
-            const token = getToken();
-            const input = document.getElementById('admin-token-input');
-            if (token && input) {
-                input.value = token;
-                document.getElementById('auth-status').innerText = 'Token set.';
-            }
             document.getElementById('error').innerText = '';
 
             await syncNow();
@@ -953,13 +950,20 @@
                 tbody.innerHTML = '<tr><th>UID</th><th>Member</th><th>Status</th><th>Version</th><th>Counter</th><th>Enrolled</th><th>Action</th></tr>';
                 tags.forEach(t => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td><code>${escapeHtml(t.uid)}</code></td><td>${memberLabel(t.member_key)}</td><td>${escapeHtml(t.status)}</td><td>${escapeHtml(String(t.key_version))}</td><td>${escapeHtml(String(t.last_counter))}</td><td>${escapeHtml(t.enrolled_at)}</td>
-                    <td><button onclick="revoke('${escapeHtml(t.uid)}')">Revoke</button></td>`;
+                    // Only active tags offer Revoke; a revoked tag is already
+                    // revoked.
+                    const action = t.status === 'active'
+                        ? `<button onclick="revoke('${escapeHtml(t.uid)}')">Revoke</button>`
+                        : '<span style="color:var(--on-surface-muted); font-size:12px;">revoked</span>';
+                    tr.innerHTML = `<td><code>${escapeHtml(t.uid)}</code></td><td>${memberLabel(t.member_key)}</td><td>${escapeHtml(t.status)}</td><td>${escapeHtml(String(t.key_version))}</td><td>${escapeHtml(String(t.last_counter))}</td><td>${fmtTime(t.enrolled_at)}</td>
+                    <td>${action}</td>`;
                     tbody.appendChild(tr);
                 });
             });
 
             api('/devices').then(devices => {
+                knownDevices.clear();
+                devices.forEach(d => knownDevices.add(d.device_id));
                 const tbody = document.getElementById('devices-table');
                 tbody.innerHTML = '<tr><th>Device ID</th><th>Role</th><th>Offline Verify</th><th>Presence</th><th>Last Seen</th><th>Action</th></tr>';
                 devices.forEach(d => {
@@ -974,8 +978,14 @@
                                 <span id="status-override-${escapeHtml(d.device_id)}" style="font-family:var(--font-mono); font-size:12px;"></span>
                             </div>
                         `;
+                    } else {
+                        const safeId = d.device_id.replace(/'/g, "\\'");
+                        actionHtml = `<button type="button" onclick="removeDevice('${safeId}')">Remove</button>`;
                     }
-                    tr.innerHTML = `<td><code>${escapeHtml(d.device_id)}</code></td><td>${escapeHtml(d.role)}</td><td>${escapeHtml(String(d.offline_verify))}</td><td>${escapeHtml(d.presence)}</td><td>${escapeHtml(d.last_seen || '')}</td><td>${actionHtml}</td>`;
+                    const presenceBadge = d.presence === 'online'
+                        ? '<span class="badge badge-granted">online</span>'
+                        : '<span class="badge badge-denied">offline</span>';
+                    tr.innerHTML = `<td><code>${escapeHtml(d.device_id)}</code></td><td>${escapeHtml(d.role)}</td><td>${escapeHtml(String(d.offline_verify))}</td><td>${presenceBadge}</td><td>${fmtTime(d.last_seen)}</td><td>${actionHtml}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -985,17 +995,17 @@
                 tbody.innerHTML = '<tr><th>ID</th><th>Member</th><th>UID</th><th>Kind</th><th>Expires</th><th>Note</th><th>Created</th></tr>';
                 ovs.forEach(o => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${escapeHtml(String(o.id))}</td><td>${memberLabel(o.member_key)}</td><td>${o.uid ? '<code>'+escapeHtml(o.uid)+'</code>' : ''}</td><td>${escapeHtml(o.kind)}</td><td>${escapeHtml(o.expires_at || '')}</td><td>${escapeHtml(o.note || '')}</td><td>${escapeHtml(o.created_at)}</td>`;
+                    tr.innerHTML = `<td>${escapeHtml(String(o.id))}</td><td>${memberLabel(o.member_key)}</td><td>${o.uid ? '<code>'+escapeHtml(o.uid)+'</code>' : ''}</td><td>${escapeHtml(o.kind)}</td><td>${fmtTime(o.expires_at)}</td><td>${escapeHtml(o.note || '')}</td><td>${fmtTime(o.created_at)}</td>`;
                     tbody.appendChild(tr);
                 });
             });
 
             api('/anomalies').then(anomalies => {
                 const tbody = document.getElementById('anomalies-table');
-                tbody.innerHTML = '<tr><th>ID</th><th>Time</th><th>Device</th><th>UID</th><th>Kind</th><th>Detail</th></tr>';
+                tbody.innerHTML = '<tr><th>Time</th><th>Device</th><th>UID</th><th>Kind</th><th>Detail</th></tr>';
                 anomalies.forEach(a => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${escapeHtml(String(a.id))}</td><td>${escapeHtml(a.ts)}</td><td>${a.device_id ? '<code>'+escapeHtml(a.device_id)+'</code>' : ''}</td><td>${a.uid ? '<code>'+escapeHtml(a.uid)+'</code>' : ''}</td><td><span class="badge badge-warning">${escapeHtml(a.kind)}</span></td><td>${escapeHtml(a.detail || '')}</td>`;
+                    tr.innerHTML = `<td>${fmtTime(a.ts)}</td><td>${a.device_id ? '<code>'+escapeHtml(a.device_id)+'</code>' : ''}</td><td>${a.uid ? '<code>'+escapeHtml(a.uid)+'</code>' : ''}</td><td><span class="badge badge-warning">${escapeHtml(a.kind)}</span></td><td>${escapeHtml(a.detail || '')}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -1006,14 +1016,22 @@
                     if (!attemptsByDevice.has(r.device_id)) attemptsByDevice.set(r.device_id, []);
                     attemptsByDevice.get(r.device_id).push(r);
                 });
-                const tabs = [...attemptsByDevice.keys()].sort((a, b) => {
-                    if (a === 'keygate-frontdoor') return -1;
-                    if (b === 'keygate-frontdoor') return 1;
-                    return a.localeCompare(b);
+                // Tabs list fleet devices only: history for a removed test
+                // device stays in the database but out of the tabs.
+                api('/devices').then(devices => {
+                    knownDevices.clear();
+                    devices.forEach(d => knownDevices.add(d.device_id));
+                    const tabs = [...attemptsByDevice.keys()]
+                        .filter(d => knownDevices.has(d))
+                        .sort((a, b) => {
+                            if (a === 'keygate-frontdoor') return -1;
+                            if (b === 'keygate-frontdoor') return 1;
+                            return a.localeCompare(b);
+                        });
+                    if (!attemptTab || !tabs.includes(attemptTab)) attemptTab = tabs[0] || null;
+                    renderAttemptTabs(tabs);
+                    renderAttemptRows();
                 });
-                if (!attemptTab || !tabs.includes(attemptTab)) attemptTab = tabs[0] || null;
-                renderAttemptTabs(tabs);
-                renderAttemptRows();
             });
 
             api('/provisioning?limit=100').then(events => {
@@ -1021,7 +1039,7 @@
                 tbody.innerHTML = '<tr><th>Time</th><th>Device</th><th>UID</th><th>Member</th><th>Event</th><th>Decision</th></tr>';
                 events.forEach(ev => {
                     const tr = document.createElement('tr');
-                    tr.innerHTML = `<td>${escapeHtml(ev.ts)}</td><td>${ev.device_id ? '<code>'+escapeHtml(ev.device_id)+'</code>' : ''}</td><td>${ev.uid ? '<code>'+escapeHtml(ev.uid)+'</code>' : ''}</td><td>${memberLabel(ev.member_key)}</td><td>${escapeHtml(ev.reason || '')}</td><td>${escapeHtml(ev.decision || '')}</td>`;
+                    tr.innerHTML = `<td>${fmtTime(ev.ts)}</td><td>${ev.device_id ? '<code>'+escapeHtml(ev.device_id)+'</code>' : ''}</td><td>${ev.uid ? '<code>'+escapeHtml(ev.uid)+'</code>' : ''}</td><td>${memberLabel(ev.member_key)}</td><td>${escapeHtml(ev.reason || '')}</td><td>${decisionBadge(ev.decision)}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -1034,7 +1052,7 @@
                     const badge = ev.decision === 'online'
                         ? '<span class="badge badge-granted">online</span>'
                         : '<span class="badge badge-denied">offline</span>';
-                    tr.innerHTML = `<td>${escapeHtml(ev.ts)}</td><td>${ev.device_id ? '<code>'+escapeHtml(ev.device_id)+'</code>' : ''}</td><td>${badge}</td>`;
+                    tr.innerHTML = `<td>${fmtTime(ev.ts)}</td><td>${ev.device_id ? '<code>'+escapeHtml(ev.device_id)+'</code>' : ''}</td><td>${badge}</td>`;
                     tbody.appendChild(tr);
                 });
             });
@@ -1043,6 +1061,13 @@
         window.revoke = async function(uid) {
             if (confirm(`Revoke tag ${uid}?`)) {
                 await api(`/tags/${uid}/revoke`, {method: 'POST'});
+                load();
+            }
+        };
+
+        window.removeDevice = async function(deviceId) {
+            if (confirm(`Remove device ${deviceId}? Historical events keep their device name; a live client re-registers itself.`)) {
+                await api(`/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
                 load();
             }
         };
@@ -1184,7 +1209,7 @@
             tbody.innerHTML = '<tr><th>Job</th><th>Device</th><th>Member</th><th>UID</th><th>Created</th><th>Expires</th><th>Action</th></tr>';
             jobs.forEach(j => {
                 const tr = document.createElement('tr');
-                tr.innerHTML = `<td>${escapeHtml(j.job_id.slice(0, 8))}…</td><td><code>${escapeHtml(j.device_id)}</code></td><td>${memberLabel(j.member_key)}</td><td>${j.uid === '' ? '(wildcard)' : '<code>'+escapeHtml(j.uid)+'</code>'}</td><td>${escapeHtml(j.created_at)}</td><td>${escapeHtml(j.expires_at)}</td>
+                tr.innerHTML = `<td>${escapeHtml(j.job_id.slice(0, 8))}…</td><td><code>${escapeHtml(j.device_id)}</code></td><td>${memberLabel(j.member_key)}</td><td>${j.uid === '' ? '(wildcard)' : '<code>'+escapeHtml(j.uid)+'</code>'}</td><td>${fmtTime(j.created_at)}</td><td>${fmtTime(j.expires_at)}</td>
                 <td><button onclick="provCancel('${escapeHtml(j.job_id)}')">Cancel</button></td>`;
                 tbody.appendChild(tr);
             });
@@ -1229,14 +1254,12 @@
             if (!document.getElementById('prov-wildcard').checked) {
                 body.uid = document.getElementById('prov-uid').value.trim();
             }
-            // The Arm call posts to the admin-authed jobs endpoint (same writer
-            // protocol; /v1/jobs itself requires a bearer token the proxied
-            // browser session does not hold).
+            // The Arm call posts to the admin-authed jobs endpoint (same
+            // writer protocol; the MQTT job publisher does the dispatch).
             const res = await fetch('/admin/api/jobs', {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    ...(getToken() ? { 'Authorization': 'Bearer ' + getToken() } : {}),
                 },
                 body: JSON.stringify(body),
             });

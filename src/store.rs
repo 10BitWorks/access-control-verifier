@@ -78,11 +78,13 @@ pub(crate) fn record_roster_event_for_tag_in_tx(
     if status != "active" {
         flags |= FLAG_REVOKED;
     }
+    let mut allow_override = false;
     if let Some(kind) = override_kind {
         if kind == "ban" {
             flags |= FLAG_OVERRIDDEN_BAN;
         } else if kind == "allow" {
             flags |= FLAG_OVERRIDDEN_ALLOW;
+            allow_override = true;
         }
     }
 
@@ -91,13 +93,19 @@ pub(crate) fn record_roster_event_for_tag_in_tx(
     // established. This used to set FLAG_EXPIRY_ABSENT, which a reader scores as
     // "there is no expiry to check" and therefore grants — the same fail-open as
     // the consult ack. Absence of a membership row is a lapse, not an exemption.
+    // An ALLOW override outranks the lapse (mirrors effective_access, where
+    // overrides are checked before the member row): it must not also carry the
+    // revoked flag, or the reader's revoked-first precedence would deny what the
+    // verifier grants. An explicit tag revocation above still wins.
     let expiry_epoch = match active_until
         .as_deref()
         .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
     {
         Some(dt) => dt.timestamp().max(0) as u32,
         None => {
-            flags |= FLAG_REVOKED;
+            if !allow_override {
+                flags |= FLAG_REVOKED;
+            }
             0
         }
     };
@@ -821,6 +829,17 @@ impl Store {
 
     /// Set a device's role. Roles outside `{gate, writer, both}` are rejected
     /// (`Ok(false)`); returns `false` also when the device is unknown.
+    /// Remove a device from the fleet roster. Historical events keep their
+    /// device name; a live client re-registers itself on its next presence
+    /// publish.
+    pub fn delete_device(&mut self, device_id: &str) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM devices WHERE device_id = ?1",
+            params![device_id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn set_device_role(&mut self, device_id: &str, role: &str) -> rusqlite::Result<bool> {
         if !matches!(role, "gate" | "writer" | "both") {
             return Ok(false);
@@ -2083,25 +2102,33 @@ impl Store {
             if status != "active" {
                 flags |= FLAG_REVOKED;
             }
+            let mut allow_override = false;
             if let Some(kind) = override_kind {
                 if kind == "ban" {
                     flags |= FLAG_OVERRIDDEN_BAN;
                 } else if kind == "allow" {
                     flags |= FLAG_OVERRIDDEN_ALLOW;
+                    allow_override = true;
                 }
             }
 
             // Missing `members` row or unparseable `active_until`: the membership
             // is not established. Revoke rather than FLAG_EXPIRY_ABSENT (which a
             // reader scores as "no expiry to check" and grants). Same fail-open as
-            // the consult ack.
+            // the consult ack. An ALLOW override outranks the lapsed membership
+            // (mirrors effective_access, where overrides are checked before the
+            // member row), so it must not also carry the revoked flag: the
+            // reader's revoked-first precedence would deny what the verifier
+            // grants. An explicit tag revocation above still wins.
             let expiry_epoch = match active_until
                 .as_deref()
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
             {
                 Some(dt) => dt.timestamp().max(0) as u32,
                 None => {
-                    flags |= FLAG_REVOKED;
+                    if !allow_override {
+                        flags |= FLAG_REVOKED;
+                    }
                     0
                 }
             };
@@ -2881,5 +2908,95 @@ mod tests {
         let entry = RosterEntry::decode(&buf);
         assert_eq!(entry.flags & FLAG_REVOKED, FLAG_REVOKED);
         assert_eq!(entry.flags & crate::sync_projection::FLAG_EXPIRY_ABSENT, 0);
+    }
+
+    /// A staff ALLOW override outranks a lapsed membership: the projected
+    /// entry carries OVERRIDDEN_ALLOW and must NOT also carry REVOKED, or the
+    /// reader's revoked-first precedence would deny what effective_access
+    /// grants (2026-12-15: admin Allow on a pruned member — verifier
+    /// granted, keygate denied).
+    #[test]
+    fn projection_allow_override_outranks_lapsed_membership() {
+        let mut store = open_mem();
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+        store
+            .create_override(
+                None,
+                Some("04010203040506"),
+                "allow",
+                None,
+                Some("staff allow"),
+                "2026-12-15T00:00:00Z",
+            )
+            .unwrap();
+
+        let tx = store.conn.transaction().unwrap();
+        record_roster_event_for_tag_in_tx(&tx, "04010203040506", "2026-12-15T00:00:01Z").unwrap();
+        tx.commit().unwrap();
+
+        let blob: String = store
+            .conn
+            .query_row(
+                "SELECT entry_blob FROM roster_events ORDER BY roster_gen DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bytes = hex::decode(blob).unwrap();
+        let mut buf = [0u8; ROSTER_ENTRY_SIZE];
+        buf.copy_from_slice(&bytes);
+        let entry = RosterEntry::decode(&buf);
+        assert_eq!(
+            entry.flags & crate::sync_projection::FLAG_OVERRIDDEN_ALLOW,
+            crate::sync_projection::FLAG_OVERRIDDEN_ALLOW,
+            "the allow override must reach the reader"
+        );
+        assert_eq!(
+            entry.flags & FLAG_REVOKED,
+            0,
+            "an allowed entry must not read as revoked"
+        );
+    }
+
+    /// An explicit tag revocation still beats an ALLOW override: the tag is
+    /// revoked first (matching effective_access, which checks tag status
+    /// before overrides), so the reader denies a revoked-and-allowed fob.
+    #[test]
+    fn projection_revoked_tag_beats_allow_override() {
+        let mut store = open_mem();
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+        store.revoke_tag("04010203040506").unwrap();
+        store
+            .create_override(
+                None,
+                Some("04010203040506"),
+                "allow",
+                None,
+                Some("staff allow"),
+                "2026-12-15T00:00:00Z",
+            )
+            .unwrap();
+
+        let tx = store.conn.transaction().unwrap();
+        record_roster_event_for_tag_in_tx(&tx, "04010203040506", "2026-12-15T00:00:01Z").unwrap();
+        tx.commit().unwrap();
+
+        let blob: String = store
+            .conn
+            .query_row(
+                "SELECT entry_blob FROM roster_events ORDER BY roster_gen DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let bytes = hex::decode(blob).unwrap();
+        let mut buf = [0u8; ROSTER_ENTRY_SIZE];
+        buf.copy_from_slice(&bytes);
+        let entry = RosterEntry::decode(&buf);
+        assert_eq!(entry.flags & FLAG_REVOKED, FLAG_REVOKED);
     }
 }

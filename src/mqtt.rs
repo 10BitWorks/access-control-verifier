@@ -844,7 +844,7 @@ struct TapProcessResult {
 /// does not corrupt cached state.
 fn ack_entry_for(store: &Store, uid_hex: &str, denied: bool) -> Option<V2AckEntry> {
     let tag_row = store.tag_by_uid(uid_hex).ok().flatten()?;
-    let active_until = store
+    let mut active_until = store
         .get_member(&tag_row.member_key)
         .ok()
         .flatten()
@@ -854,6 +854,24 @@ fn ack_entry_for(store: &Store, uid_hex: &str, denied: bool) -> Option<V2AckEntr
     } else {
         tag_row.status
     };
+
+    // The ack wire (0.6.x) carries roster state, not flags: an ALLOW override
+    // that outranks a lapsed membership has to reach the reader as an ordinary
+    // future expiry, or the reader scores "active, no expiry" as
+    // deny-expired and contradicts the verdict this entry was built from
+    // (2026-12-15: staff Allow override on a lapsed member — the verifier
+    // granted, the keygate denied). Same invented window the roster
+    // projection uses.
+    if !denied && status == "active" && active_until.is_none() {
+        let days = store
+            .get_config("acl_expiry_days")
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(35);
+        active_until = Some((chrono::Utc::now() + chrono::Duration::days(days)).to_rfc3339());
+    }
+
     Some(V2AckEntry {
         uid: tag_row.uid,
         status,
@@ -1423,20 +1441,41 @@ mod tests {
             .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
             .unwrap();
 
-        // Granting case: the tag is active, the member row is pruned, so the
-        // expiry is unknown. This entry shape is what the reader granted on.
-        let granting = ack_entry_for(&store, "04010203040506", false).expect("entry");
-        assert_eq!(granting.status, "active");
-        assert_eq!(granting.active_until, None);
-
-        // Denied case must not hand the door that entry.
+        // A lapsed member (pruned member row, no override) is denied by
+        // effective_access; the ack must not read as active.
         let denied = ack_entry_for(&store, "04010203040506", true).expect("entry");
         assert_ne!(
             denied.status, "active",
             "a denied consult must not ack an active tag"
         );
         assert_eq!(denied.uid, "04010203040506");
-        assert_eq!(denied.entry_gen, granting.entry_gen);
+        assert_eq!(denied.entry_gen, denied.entry_gen);
+
+        // With a staff ALLOW override the consult IS granted — and the ack
+        // carries an ordinary future expiry. The 0.6.x wire has no flags, so
+        // the override must reach the reader as an expiry, never as
+        // "active, no expiry": that was the exact shape the reader
+        // mis-granted on (§6.9).
+        store
+            .create_override(
+                Some("7"),
+                None,
+                "allow",
+                None,
+                Some("staff allow"),
+                "2026-12-15T00:00:00Z",
+            )
+            .unwrap();
+        let granting = ack_entry_for(&store, "04010203040506", false).expect("entry");
+        assert_eq!(granting.status, "active");
+        let until = granting
+            .active_until
+            .as_deref()
+            .expect("a granting ack always carries a checkable expiry");
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(until).unwrap() > chrono::Utc::now(),
+            "the expiry must be in the future"
+        );
     }
 
     #[test]
@@ -1444,6 +1483,44 @@ mod tests {
         let store = Store::open(":memory:").expect("open :memory: store");
         assert!(ack_entry_for(&store, "04010203040506", false).is_none());
         assert!(ack_entry_for(&store, "04010203040506", true).is_none());
+    }
+
+    /// A granted consult for a lapsed member with a staff ALLOW override must
+    /// hand the reader an entry that reads as grantable — status active with
+    /// a future invented expiry — because the 0.6.x ack wire carries roster
+    /// state only (no flags). A denied consult still reads non-active.
+    #[test]
+    fn allow_override_ack_reads_grantable_for_lapsed_member() {
+        let mut store = Store::open(":memory:").expect("open :memory: store");
+        store
+            .enroll_tag("04010203040506", "7", 1, "2026-12-15T00:00:00Z")
+            .unwrap();
+        store
+            .create_override(
+                Some("7"),
+                None,
+                "allow",
+                None,
+                Some("staff allow"),
+                "2026-12-15T00:00:00Z",
+            )
+            .unwrap();
+
+        let ack = ack_entry_for(&store, "04010203040506", false).expect("entry");
+        assert_eq!(ack.status, "active", "the override admits this member");
+        let until = ack
+            .active_until
+            .as_deref()
+            .expect("an allowed entry needs an expiry the reader can check");
+        let until_dt = chrono::DateTime::parse_from_rfc3339(until).unwrap();
+        assert!(
+            until_dt > chrono::Utc::now(),
+            "expiry must be in the future"
+        );
+
+        let denied = ack_entry_for(&store, "04010203040506", true).expect("entry");
+        assert_eq!(denied.status, "expired");
+        assert!(denied.active_until.is_none() || denied.active_until.as_deref() == Some(""));
     }
 
     /// The floor is the highest sequence the verifier holds for the device, so

@@ -26,6 +26,28 @@ pub struct SyncConfig {
     pub authentik_token: String,
     pub authentik_group: String,
     pub sync_interval_minutes: u64,
+    /// CiviCRM APIv4 endpoint + credentials. When present, the hourly sync
+    /// reads each member's real membership end date instead of inventing one.
+    pub civicrm: Option<CiviConfig>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CiviConfig {
+    pub api_url: String,
+    pub auth: String,
+    pub key: String,
+}
+
+impl CiviConfig {
+    pub fn from_env() -> Option<Self> {
+        let api_url = std::env::var("CIVICRM_API_URL").ok()?;
+        let auth = std::env::var("CIVICRM_AUTH").ok()?;
+        let key = std::env::var("CIVICRM_KEY").ok()?;
+        if api_url.is_empty() || auth.is_empty() || key.is_empty() {
+            return None;
+        }
+        Some(Self { api_url, auth, key })
+    }
 }
 
 impl SyncConfig {
@@ -41,6 +63,7 @@ impl SyncConfig {
             authentik_token,
             authentik_group,
             sync_interval_minutes,
+            civicrm: CiviConfig::from_env(),
         })
     }
 
@@ -55,6 +78,10 @@ impl SyncConfig {
 pub struct SyncStats {
     pub added_or_updated: usize,
     pub removed: usize,
+    /// Group members skipped because CiviCRM shows no membership in an
+    /// admitted status: their rows are pruned (and their tags revoked) this
+    /// cycle. Only nonzero when the CiviCRM feature is enabled.
+    pub lapsed: usize,
 }
 
 /// Row counts from the one-shot username → pk remap plus how many users
@@ -138,7 +165,29 @@ pub async fn run_sync_cycle(store: Arc<Mutex<Store>>, config: &SyncConfig) -> Re
             return Err(err);
         }
     };
-    match apply_users(store.clone(), users).await {
+
+    // Real membership end dates from CiviCRM. A failure or a disabled config
+    // falls back to the invented expiry (fail-open, matching the
+    // offline-first philosophy): the sync must never lock members out
+    // because CiviCRM hiccuped.
+    let contact_ids: Vec<String> = users.iter().filter_map(civi_contact_id).collect();
+    let civi_ends = match config.civicrm.as_ref() {
+        Some(civi) if !contact_ids.is_empty() => {
+            match fetch_membership_ends(civi, &contact_ids).await {
+                Ok(ends) => Some(ends),
+                Err(err) => {
+                    tracing::warn!(
+                        error = format!("{err:#}"),
+                        "civi membership fetch failed; members keep the invented expiry this cycle"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
+    match apply_users(store.clone(), users, civi_ends.as_ref()).await {
         Ok(stats) => Ok(stats),
         Err(err) => {
             tracing::warn!(error = format!("{err:#}"), "authentik sync apply failed");
@@ -147,6 +196,136 @@ pub async fn run_sync_cycle(store: Arc<Mutex<Store>>, config: &SyncConfig) -> Re
         }
     }
 }
+
+/// `attributes.civicrm.contact_id` — the anchor the login policy refreshes at
+/// every login. Accepts a JSON string or number.
+fn civi_contact_id(user: &AuthentikUser) -> Option<String> {
+    let attrs = user.attributes.as_ref()?;
+    let v = attrs.get("civicrm")?.get("contact_id")?;
+    if let Some(s) = v.as_str() {
+        let s = s.trim().to_string();
+        return if s.is_empty() { None } else { Some(s) };
+    }
+    v.as_u64().map(|n| n.to_string())
+}
+
+/// One contact's CiviCRM membership state, from the statuses the login
+/// policy admits (Current/New/Grace/Pending): `end_date` is the latest end
+/// date among them (None when none of the rows carries one), `has_active`
+/// says whether any matching row exists at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiviEnd {
+    pub end_date: Option<String>,
+    pub has_active: bool,
+}
+
+const CIVI_STATUSES: &[&str] = &["Current", "New", "Grace", "Pending"];
+const CIVI_CHUNK: usize = 50;
+
+/// Membership end dates for a batch of contact ids. A contact absent from
+/// the result has no membership rows in the admitted statuses — CiviCRM says
+/// they lapsed.
+async fn fetch_membership_ends(
+    civi: &CiviConfig,
+    contact_ids: &[String],
+) -> Result<HashMap<String, CiviEnd>> {
+    let client = http_client()?;
+    let mut ends: HashMap<String, CiviEnd> = HashMap::new();
+
+    for chunk in contact_ids.chunks(CIVI_CHUNK) {
+        let params = serde_json::json!({
+            "where": [
+                ["contact_id", "IN", chunk],
+                ["status_id:name", "IN", CIVI_STATUSES],
+            ],
+            "select": ["contact_id", "end_date"],
+            "limit": 0,
+        });
+        let resp = client
+            .post(format!(
+                "{}/Membership/get",
+                civi.api_url.trim_end_matches('/')
+            ))
+            .header("X-Civi-Auth", format!("Bearer {}", civi.auth))
+            .header("X-Civi-Key", &civi.key)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .form(&[("params", params.to_string())])
+            .send()
+            .await
+            .context("CiviCRM request failed")?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            anyhow::bail!("CiviCRM API returned status {status}");
+        }
+        let body: serde_json::Value = resp.json().await.context("CiviCRM response parse failed")?;
+        let rows = body
+            .get("values")
+            .and_then(|v| v.as_array())
+            .context("CiviCRM response missing values")?;
+
+        for row in rows {
+            let cid = match row.get("contact_id") {
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            };
+            let Some(cid) = cid else { continue };
+            let end_date = row
+                .get("end_date")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let slot = ends.entry(cid).or_insert(CiviEnd {
+                end_date: None,
+                has_active: true,
+            });
+            slot.has_active = true;
+            // Latest end date wins: renewals stack memberships, and the one
+            // that keeps the member current longest is the truth.
+            match (&slot.end_date, &end_date) {
+                (None, Some(new)) => slot.end_date = Some(new.clone()),
+                (Some(old), Some(new)) if new > old => slot.end_date = Some(new.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    Ok(ends)
+}
+
+/// What `members.active_until` should be for one user, given the CiviCRM
+/// state (if the feature is on and the fetch succeeded). Pure, so it can be
+/// unit-tested without HTTP.
+fn active_until_for(
+    contact_id: Option<&str>,
+    civi_ends: Option<&HashMap<String, CiviEnd>>,
+    invented: &str,
+) -> Result<String, Lapsed> {
+    let Some(ends) = civi_ends else {
+        return Ok(invented.to_string());
+    };
+    let Some(cid) = contact_id else {
+        return Ok(invented.to_string());
+    };
+    match ends.get(cid) {
+        // An admitted membership with a known end date: trust CiviCRM's date.
+        Some(CiviEnd {
+            end_date: Some(end),
+            ..
+        }) => Ok(format!("{end}T23:59:59Z")),
+        // An admitted membership without an end date (e.g. Pending): keep the
+        // invented window.
+        Some(_) => Ok(invented.to_string()),
+        // The contact has no membership rows in the admitted statuses:
+        // CiviCRM says they lapsed, whether or not the group cache still
+        // lists them.
+        None => Err(Lapsed),
+    }
+}
+
+/// Marker for a group member whose CiviCRM memberships have all lapsed: the
+/// sync skips them, and the prune path revokes their tags.
+struct Lapsed;
 
 fn http_client() -> Result<Client> {
     Client::builder()
@@ -257,7 +436,14 @@ pub async fn lookup_user_pk_by_username(
     Ok(if matches.next().is_some() { None } else { pk })
 }
 
-async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Result<SyncStats> {
+async fn apply_users(
+    store: Arc<Mutex<Store>>,
+    users: Vec<AuthentikUser>,
+    civi_ends: Option<&HashMap<String, CiviEnd>>,
+) -> Result<SyncStats> {
+    // The map is small (one entry per member); clone it so the blocking task
+    // owns everything it touches.
+    let civi_ends = civi_ends.cloned();
     tokio::task::spawn_blocking(move || -> Result<SyncStats> {
         let mut guard = store
             .lock()
@@ -287,6 +473,7 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
             .context("Failed to begin sync transaction")?;
 
         let mut added_or_updated = 0usize;
+        let mut lapsed = 0usize;
         let mut seen: HashSet<String> = HashSet::new();
         for user in &users {
             let display_name = match user.name.as_deref() {
@@ -295,6 +482,27 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
             };
             let phone = phone_from_attributes(user.attributes.as_ref());
             let member_key = user.pk.as_str();
+
+            // Real CiviCRM end date when the feature is on; otherwise the
+            // invented window. A group member whose CiviCRM memberships have
+            // all lapsed is skipped: the prune below revokes their tags —
+            // CiviCRM is the membership truth, the group is just a cache.
+            let active_until = match active_until_for(
+                civi_contact_id(user).as_deref(),
+                civi_ends.as_ref(),
+                &active_until,
+            ) {
+                Ok(active_until) => active_until,
+                Err(Lapsed) => {
+                    lapsed += 1;
+                    tracing::info!(
+                        member_key,
+                        username = %user.username,
+                        "member skipped: no active CiviCRM membership (tags will be revoked)"
+                    );
+                    continue;
+                }
+            };
 
             let old_active_until: Option<String> = tx
                 .query_row(
@@ -375,7 +583,30 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
             )
             .context("Failed to delete stale member")?;
             removed += 1;
+            // Revoked roster events so delta syncs carry the prune (full
+            // snapshots project from the live DB either way). Without this a
+            // pruned member's tags stay grantable on readers until their
+            // next full resync.
+            let mut tag_stmt = tx
+                .prepare("SELECT uid FROM tags WHERE member_key = ?1 AND status = 'active'")
+                .context("Failed to prepare tag query for pruned member")?;
+            let tag_uids: Vec<String> = tag_stmt
+                .query_map(params![key], |r| r.get(0))
+                .context("Failed to query tags for pruned member")?
+                .collect::<Result<Vec<String>, _>>()
+                .context("Failed to collect tag uids for pruned member")?;
+            drop(tag_stmt);
+            for uid in &tag_uids {
+                tx.execute(
+                    "UPDATE tags SET entry_gen = entry_gen + 1 WHERE uid = ?1",
+                    params![uid],
+                )
+                .context("Failed to bump tag entry_gen for pruned member")?;
+                crate::store::record_roster_event_for_tag_in_tx(&tx, uid, &now_str)
+                    .context("Failed to record roster event for pruned member")?;
+            }
         }
+        let _ = &mut lapsed;
 
         tx.execute(
             "INSERT INTO sync_state (id, last_success, last_attempt, detail)
@@ -392,6 +623,7 @@ async fn apply_users(store: Arc<Mutex<Store>>, users: Vec<AuthentikUser>) -> Res
         Ok(SyncStats {
             added_or_updated,
             removed,
+            lapsed,
         })
     })
     .await

@@ -1486,4 +1486,38 @@ too. `/v1/auth` and `EMQX_SHARED_SECRET` are removed outright; the
 and that override now writes an audit row instead of opening the latch
 unrecorded).
 
+0.7.0 completes the panel: every section is a collapsed expander, the
+bearer-token banner is gone (Authentik session sign-in with the admin
+role is the primary path; an expired browser is redirected straight into
+sign-in, and bearer auth remains server-side for scripts), timestamps
+render as relative time in the shop timezone with the exact stamp on
+hover, override expiry is a datetime-local picker, and devices gain
+`DELETE /admin/api/devices/{id}` (the stale v1-era roster rows keygate1,
+keygate2 and oc-test-dev were removed; history keeps their names).
+
+#### 6.12 A staff Allow override didn't reach the door (0.7.0)
+
+Adding a staff Allow override made `effective_access` grant while the
+door still denied — reported live on 2026-12-15 with an admin's lapsed
+fob, and caught by the new `verdict_mismatch` anomaly on the first tap
+(`verifier=granted (granted) vs keygate=denied (expired)`). The override
+existed only in `effective_access`; neither reader path carried it:
+
+- The projection paired `OVERRIDDEN_ALLOW` with `REVOKED` (a pruned
+  member row sets the revoked flag), and the reader's revoked-first
+  precedence denied the pair.
+- The consult ack derived its entry from the raw tag row: a lapsed
+  member's entry was `active` with no expiry — the same fail-open shape
+  §6.9 fixed, this time scoring as deny instead of grant.
+
+Fixed in 0.7.0: an ALLOW override no longer travels with the revoked
+flag (an explicit tag revocation still wins — the tag-status check comes
+first in both `effective_access` and the projection), and a granted
+consult always acks with a checkable future expiry. Online taps work
+immediately; a reader's cached entry picks up the override at its next
+sync (boot or reconnect). The answer to "didn't the keygate wait for
+the verifier?" is yes — it waits, then scores the roster state the
+verifier sent; the state was wrong, not the waiting.
+
+
 

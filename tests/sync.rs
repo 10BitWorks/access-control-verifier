@@ -1003,3 +1003,91 @@ async fn test_no_civi_config_keeps_invented_expiry() {
         "without CiviCRM the invented 35-day window stands"
     );
 }
+
+#[tokio::test]
+async fn test_civi_grace_member_is_admitted_without_end_date() {
+    // A Grace membership's end_date is the already-passed date that put the
+    // member into grace (ACH payers sit here while the payment processes).
+    // CiviCRM keeps them admitted through its own grace window and the sync
+    // bounds that hourly by status — so a Grace-only contact is admitted on
+    // the invented window, never denied on the stale date.
+    let mock_server = MockServer::start().await;
+    let config = test_config_with_civi(mock_server.uri());
+    let db_file = NamedTempFile::new().unwrap();
+    let store = open_store(&db_file);
+
+    Mock::given(method("GET"))
+        .and(path("/api/v3/core/users/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(one_page(vec![user_with_contact(1, "kimberly", "89")])),
+        )
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/members/ajax/api4/Membership/get"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(civi_response(serde_json::json!([{
+                "contact_id": 89,
+                "end_date": "2026-12-13",
+                "status_id:name": "Grace"
+            }]))),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let stats: SyncStats = run_sync_cycle(store.clone(), &config)
+        .await
+        .expect("sync should succeed");
+    assert_eq!(stats.added_or_updated, 1);
+    assert_eq!(stats.lapsed, 0, "a Grace member is not lapsed");
+
+    let expected = (chrono::Utc::now() + chrono::Duration::days(35))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    assert_eq!(
+        member_field(&db_file, "1", "active_until"),
+        expected,
+        "Grace falls back to the invented window, bounded hourly by status"
+    );
+}
+
+#[tokio::test]
+async fn test_civi_mixed_grace_and_current_uses_current_end_date() {
+    let mock_server = MockServer::start().await;
+    let config = test_config_with_civi(mock_server.uri());
+    let db_file = NamedTempFile::new().unwrap();
+    let store = open_store(&db_file);
+
+    Mock::given(method("GET"))
+        .and(path("/api/v3/core/users/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(one_page(vec![user_with_contact(1, "alice", "42")])),
+        )
+        .mount(&mock_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/members/ajax/api4/Membership/get"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(civi_response(serde_json::json!([
+                { "contact_id": 42, "end_date": "2026-12-13", "status_id:name": "Grace" },
+                { "contact_id": 42, "end_date": "2027-06-30", "status_id:name": "Current" }
+            ]))),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let stats: SyncStats = run_sync_cycle(store.clone(), &config)
+        .await
+        .expect("sync should succeed");
+    assert_eq!(stats.added_or_updated, 1);
+
+    assert_eq!(
+        member_field(&db_file, "1", "active_until"),
+        "2027-06-30T23:59:59Z",
+        "the Current membership's end date wins over the Grace row"
+    );
+}

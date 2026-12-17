@@ -238,7 +238,7 @@ async fn fetch_membership_ends(
                 ["contact_id", "IN", chunk],
                 ["status_id:name", "IN", CIVI_STATUSES],
             ],
-            "select": ["contact_id", "end_date"],
+            "select": ["contact_id", "end_date", "status_id:name"],
             "limit": 0,
         });
         let resp = client
@@ -275,13 +275,21 @@ async fn fetch_membership_ends(
                 .get("end_date")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
+            let in_grace = row.get("status_id:name").and_then(|v| v.as_str()) == Some("Grace");
             let slot = ends.entry(cid).or_insert(CiviEnd {
                 end_date: None,
                 has_active: true,
             });
             slot.has_active = true;
             // Latest end date wins: renewals stack memberships, and the one
-            // that keeps the member current longest is the truth.
+            // that keeps the member current longest is the truth. A Grace
+            // row's end_date is the already-passed date that put the member
+            // into grace — CiviCRM keeps them admitted through its own grace
+            // window and this sync bounds that hourly by status, so a Grace
+            // row contributes admission only, never its stale date.
+            if in_grace {
+                continue;
+            }
             match (&slot.end_date, &end_date) {
                 (None, Some(new)) => slot.end_date = Some(new.clone()),
                 (Some(old), Some(new)) if new > old => slot.end_date = Some(new.clone()),

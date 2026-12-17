@@ -36,6 +36,19 @@ fn bump_roster_gen_in_tx(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<u64
     Ok(new_gen)
 }
 
+/// The grace window (days past `active_until` a member stays admitted),
+/// mirroring `effective_access`. The projection bakes it into roster entries
+/// and ack expiries so a member inside their grace window is not denied at
+/// the door while the verifier grants.
+fn grace_days_from_tx(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM config WHERE key = 'grace_days'), 5)",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(5)
+}
+
 pub(crate) fn record_roster_event_for_tag_in_tx(
     tx: &rusqlite::Transaction<'_>,
     uid: &str,
@@ -97,11 +110,15 @@ pub(crate) fn record_roster_event_for_tag_in_tx(
     // overrides are checked before the member row): it must not also carry the
     // revoked flag, or the reader's revoked-first precedence would deny what the
     // verifier grants. An explicit tag revocation above still wins.
+    let grace_days = grace_days_from_tx(tx);
     let expiry_epoch = match active_until
         .as_deref()
         .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
     {
-        Some(dt) => dt.timestamp().max(0) as u32,
+        // Project the grace window into the entry: effective_access grants
+        // through active_until + grace_days, and a reader must not deny
+        // inside that window while the verifier grants.
+        Some(dt) => (dt + chrono::Duration::days(grace_days)).timestamp().max(0) as u32,
         None => {
             if !allow_override {
                 flags |= FLAG_REVOKED;
@@ -162,7 +179,7 @@ impl Store {
     }
 
     pub fn apply_schema(&mut self) -> rusqlite::Result<()> {
-        Self::apply_schema_to(&self.conn)?;
+        Self::apply_schema_to(&mut self.conn)?;
 
         let tx = self.conn.transaction()?;
         let defaults = [
@@ -187,7 +204,7 @@ impl Store {
     /// Idempotent schema application, including the one-active-tag-per-member
     /// migration (see schema.sql). Split out so the migration itself is
     /// unit-testable against pre-existing data.
-    fn apply_schema_to(conn: &Connection) -> rusqlite::Result<()> {
+    fn apply_schema_to(conn: &mut Connection) -> rusqlite::Result<()> {
         let schema = include_str!("../schema.sql");
         conn.execute_batch(schema)?;
 
@@ -309,6 +326,40 @@ impl Store {
                  ALTER TABLE tap_reports_new RENAME TO tap_reports;
                  COMMIT;",
             )?;
+        }
+
+        // v0.8.1: the projection expiry now includes grace_days (a member
+        // inside their grace window must not be denied at the door while the
+        // verifier grants). One-time re-projection of every active tag so
+        // delta-synced readers converge without waiting for a date change to
+        // re-fire their event.
+        let grace_projected: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM config WHERE key = 'roster_grace_projected')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !grace_projected {
+            let tx = conn.transaction()?;
+            {
+                let mut stmt = tx.prepare("SELECT uid FROM tags WHERE status = 'active'")?;
+                let uids: Vec<String> = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()?;
+                drop(stmt);
+                let now = chrono::Utc::now().to_rfc3339();
+                for uid in &uids {
+                    tx.execute(
+                        "UPDATE tags SET entry_gen = entry_gen + 1 WHERE uid = ?1",
+                        params![uid],
+                    )?;
+                    record_roster_event_for_tag_in_tx(&tx, uid, &now)?;
+                }
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO config (key, value) VALUES ('roster_grace_projected', '1')",
+                [],
+            )?;
+            tx.commit()?;
         }
 
         Ok(())
@@ -2120,11 +2171,17 @@ impl Store {
             // member row), so it must not also carry the revoked flag: the
             // reader's revoked-first precedence would deny what the verifier
             // grants. An explicit tag revocation above still wins.
+            let grace_days: i64 = self
+                .get_config("grace_days")?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5);
             let expiry_epoch = match active_until
                 .as_deref()
                 .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
             {
-                Some(dt) => dt.timestamp().max(0) as u32,
+                // Grace projected into the entry, mirroring effective_access
+                // (which grants through active_until + grace_days).
+                Some(dt) => (dt + chrono::Duration::days(grace_days)).timestamp().max(0) as u32,
                 None => {
                     if !allow_override {
                         flags |= FLAG_REVOKED;
@@ -2531,7 +2588,7 @@ mod tests {
     /// same tap_id must be storable, and the old row must survive.
     #[test]
     fn migration_rekeys_tap_reports_to_tap_id_and_kind() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE tap_reports (
                 tap_id TEXT PRIMARY KEY,
@@ -2551,7 +2608,7 @@ mod tests {
         )
         .unwrap();
 
-        Store::apply_schema_to(&conn).unwrap();
+        Store::apply_schema_to(&mut conn).unwrap();
 
         let kind_pk: bool = conn
             .query_row(
@@ -2789,7 +2846,7 @@ mod tests {
     /// retire all but the newest-enrolled active tag per member.
     #[test]
     fn migration_retires_preexisting_concurrently_active_tags() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE tags (
                 uid TEXT PRIMARY KEY,
@@ -2808,7 +2865,7 @@ mod tests {
         )
         .unwrap();
 
-        Store::apply_schema_to(&conn).unwrap();
+        Store::apply_schema_to(&mut conn).unwrap();
 
         let status = |uid: &str| -> String {
             conn.query_row(

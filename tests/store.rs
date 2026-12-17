@@ -430,15 +430,29 @@ fn test_additive_schema_and_entry_gen_backfill() {
     // Now open Store on that preexisting db, which runs apply_schema
     let store = Store::open(&db_path).unwrap();
 
-    // Verify config default roster_gen = 0
+    // Verify config roster_gen advanced to 1: the 0.8.1 grace re-projection
+    // re-recorded events for active tags, which bumps the generation (that
+    // bump is how readers learn the entries changed).
     assert_eq!(
         store.get_config("roster_gen").unwrap().as_deref(),
-        Some("0")
+        Some("1")
     );
 
-    // Verify existing tag row received default entry_gen = 1
+    // Verify existing tag row received default entry_gen = 1, then the 0.8.1
+    // grace re-projection bumped it once and recorded an event (so delta
+    // readers converge on the new expiry rule).
     let tag = store.tag_by_uid("pre_uid_1").unwrap().expect("tag found");
-    assert_eq!(tag.entry_gen, 1);
+    assert_eq!(tag.entry_gen, 2);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let events: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM roster_events WHERE uid = 'pre_uid_1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(events >= 1, "re-projection recorded an event for the tag");
 
     // Verify audit_log row has null member_key and can be read by list_audit
     let audits = store.list_audit(10, None, None).unwrap();

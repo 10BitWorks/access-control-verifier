@@ -872,6 +872,21 @@ fn ack_entry_for(store: &Store, uid_hex: &str, denied: bool) -> Option<V2AckEntr
         active_until = Some((chrono::Utc::now() + chrono::Duration::days(days)).to_rfc3339());
     }
 
+    // Project the verifier's grace onto the entry: effective_access grants
+    // through active_until + grace_days, and a member inside their grace
+    // window must not be denied at the door while the verifier grants.
+    let grace_days = store
+        .get_config("grace_days")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(5);
+    if let Some(ts) = &mut active_until {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) {
+            *ts = (dt + chrono::Duration::days(grace_days)).to_rfc3339();
+        }
+    }
+
     Some(V2AckEntry {
         uid: tag_row.uid,
         status,

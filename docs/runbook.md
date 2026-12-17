@@ -1538,6 +1538,20 @@ login) and sets `active_until` to the latest end date. The reader's
 existing grace logic (`grace_days`) applies on top; an admitted
 membership without an end date (e.g. Pending) keeps the invented window.
 
+**Grace members (0.8.1).** The first cut of this denied ACH payers:
+CiviCRM puts a late-paying member into Grace by keeping their
+*already-passed* end date alive, so 0.8.0's "latest end date" landed in
+the past and the door denied a member CiviCRM still admits (Kimberly
+Martin, end date 2026-12-13, denied on 2026-12-15). Two fixes: a Grace
+row now contributes *admission only* — never its stale end date — so a
+Grace member carries the invented window, bounded hourly by CiviCRM's
+own status (when the status job moves them out of Grace, the next sync
+prunes them); and the projection plus the consult ack now bake
+`grace_days` into the entry expiry, so the door honors the verifier's
+grace window for *any* membership end date. A one-time re-projection at
+startup re-records every active tag's event under the new rule so
+delta-synced readers converge immediately.
+
 A group member whose CiviCRM memberships have all left the admitted
 statuses has lapsed: their member row is pruned and their tags emit
 revoked roster events on that cycle — CiviCRM is the membership truth;
